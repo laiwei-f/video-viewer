@@ -95,6 +95,7 @@ interface VideoPlayerProps {
   activeLoopRange?: {start: number; end: number} | null;
   onAddPointMarker?: () => void;
   onClearLoopRange?: () => void;
+  shortcutsEnabled?: boolean;
 }
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
@@ -148,6 +149,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   activeLoopRange = null,
   onAddPointMarker,
   onClearLoopRange,
+  shortcutsEnabled = true,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
@@ -172,6 +174,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setSeekFeedback({side, text});
     if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
     feedbackTimerRef.current = window.setTimeout(() => setSeekFeedback(null), 650);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    };
   }, []);
 
   const revealControls = useCallback(() => {
@@ -231,6 +239,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // Keyboard shortcuts
   useEffect(() => {
+    if (!shortcutsEnabled) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
@@ -313,6 +322,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     onAddPointMarker,
     revealControls,
     showSeekFeedback,
+    shortcutsEnabled,
   ]);
 
   const primaryTrack = useMemo(

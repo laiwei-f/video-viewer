@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
@@ -34,7 +34,9 @@ struct ProxyTarget {
 struct ProxyInner {
     port: Option<u16>,
     targets: HashMap<String, ProxyTarget>,
+    target_order: VecDeque<String>,
     mpds: HashMap<String, String>,
+    mpd_order: VecDeque<String>,
 }
 
 #[derive(Clone)]
@@ -472,10 +474,15 @@ async fn ensure_proxy_port(state: &BilibiliState) -> Result<u16, String> {
 fn register_proxy_target(state: &BilibiliState, port: u16, url: String, fallback_mime: &str) -> String {
     let token = new_token();
     if let Ok(mut inner) = state.proxy.lock() {
-        // Keep map bounded to avoid unbounded growth over long sessions
-        if inner.targets.len() > 160 {
-            inner.targets.clear();
+        // Evict only oldest entries instead of clearing the entire map (keeps active playback alive)
+        while inner.targets.len() >= 180 {
+            if let Some(oldest) = inner.target_order.pop_front() {
+                inner.targets.remove(&oldest);
+            } else {
+                break;
+            }
         }
+        inner.target_order.push_back(token.clone());
         inner.targets.insert(
             token.clone(),
             ProxyTarget {
@@ -490,9 +497,14 @@ fn register_proxy_target(state: &BilibiliState, port: u16, url: String, fallback
 fn register_proxy_mpd(state: &BilibiliState, port: u16, mpd_xml: String) -> String {
     let token = new_token();
     if let Ok(mut inner) = state.proxy.lock() {
-        if inner.mpds.len() > 40 {
-            inner.mpds.clear();
+        while inner.mpds.len() >= 48 {
+            if let Some(oldest) = inner.mpd_order.pop_front() {
+                inner.mpds.remove(&oldest);
+            } else {
+                break;
+            }
         }
+        inner.mpd_order.push_back(token.clone());
         inner.mpds.insert(token.clone(), mpd_xml);
     }
     format!("http://127.0.0.1:{port}/mpd/{token}.mpd")
@@ -1526,7 +1538,9 @@ pub async fn parse_bilibili_video(
     let yt_clone = yt_dlp.clone();
     let raw_json = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let mut cmd = Command::new(&yt_clone);
-        cmd.args(["-J", "--no-playlist", "--no-warnings", "--"])
+        cmd.env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .args(["-J", "--no-playlist", "--no-warnings", "--"])
             .arg(&url_clone)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1825,8 +1839,11 @@ pub fn start_bilibili_download(
 
     std::thread::spawn(move || {
         let mut cmd = Command::new(&yt_dlp);
-        cmd.arg("--no-playlist")
+        cmd.env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .arg("--no-playlist")
             .arg("--no-warnings")
+            .arg("--no-quiet")
             .arg("--newline")
             .arg("--progress")
             .arg("--no-simulate")

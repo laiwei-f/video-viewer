@@ -60,7 +60,13 @@ export function useMediaEngine(
       }
       mpegtsRef.current = null;
     }
-  }, []);
+    const video = videoRef.current;
+    if (video && video.hasAttribute('src')) {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    }
+  }, [videoRef]);
 
   const itemId = item?.id ?? null;
   const itemFormat = item?.format ?? 'UNKNOWN';
@@ -88,7 +94,7 @@ export function useMediaEngine(
     }
 
     const applyResume = () => {
-      if (hasAppliedResumeRef.current === sourceKey) return;
+      if (cancelled || hasAppliedResumeRef.current === sourceKey) return;
       const target = resumeRef.current;
       if (!target || target < 1.5 || !Number.isFinite(target)) {
         hasAppliedResumeRef.current = sourceKey;
@@ -111,6 +117,7 @@ export function useMediaEngine(
     };
 
     const handleNativeError = () => {
+      if (cancelled) return;
       const code = video.error?.code;
       if (itemFormat === 'MKV' || itemFormat === 'AVI') {
         setError(`当前播放器内核无法直接解码该 ${itemFormat} 文件中的视频或音频编码（常见于 HEVC / AC3 / DTS）。建议转为 MP4 (H.264/AAC) 后观看。`);
@@ -139,9 +146,10 @@ export function useMediaEngine(
             hlsRef.current = hls;
             hls.attachMedia(video);
             hls.on(Hls.Events.MEDIA_ATTACHED, () => {
-              hls.loadSource(resolvedSrc);
+              if (!cancelled) hls.loadSource(resolvedSrc);
             });
             hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+              if (cancelled) return;
               const levels: QualityLevel[] = data.levels.map((lvl, idx) => ({
                 index: idx,
                 label: lvl.height ? `${lvl.height}p` : `${Math.round(lvl.bitrate / 1000)} kbps`,
@@ -153,15 +161,14 @@ export function useMediaEngine(
               video.addEventListener('canplay', applyResume, {once: true});
             });
             hls.on(Hls.Events.ERROR, (_event, data) => {
-              if (data.fatal) {
-                if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                  setError('HLS 流媒体网络加载失败，请确认地址支持跨域访问（CORS）。');
-                } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                  hls.recoverMediaError();
-                } else {
-                  setError('HLS 解码失败，无法继续播放。');
-                  hls.destroy();
-                }
+              if (cancelled || !data.fatal) return;
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                setError('HLS 流媒体网络加载失败，请确认地址支持跨域访问（CORS）。');
+              } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                hls.recoverMediaError();
+              } else {
+                setError('HLS 解码失败，无法继续播放。');
+                hls.destroy();
               }
             });
           } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
@@ -180,6 +187,8 @@ export function useMediaEngine(
       return () => {
         cancelled = true;
         loadedSourceRef.current = null;
+        video.removeEventListener('loadedmetadata', applyResume);
+        video.removeEventListener('canplay', applyResume);
         video.removeEventListener('error', handleNativeError);
         cleanup();
       };
@@ -213,6 +222,7 @@ export function useMediaEngine(
             });
             player.initialize(video, resolvedSrc, false);
             player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
+              if (cancelled) return;
               applyResume();
               try {
                 const list = player.getRepresentationsByType('video') || [];
@@ -230,10 +240,12 @@ export function useMediaEngine(
               }
             });
             player.on(dashjs.MediaPlayer.events.ERROR, () => {
-              setError('DASH 流媒体加载失败，请确认地址有效且允许跨域访问。');
+              if (!cancelled) {
+                setError('DASH 流媒体加载失败，请确认地址有效且允许跨域访问。');
+              }
             });
           } catch {
-            setError('无法初始化 DASH 解码引擎。');
+            if (!cancelled) setError('无法初始化 DASH 解码引擎。');
           }
         })
         .catch(() => {
@@ -267,12 +279,14 @@ export function useMediaEngine(
             player.attachMediaElement(video);
             player.load();
             player.on(mpegts.Events.ERROR, () => {
-              setError(`${itemFormat} 解复用失败，请检查文件编码是否为 H.264 / AAC。`);
+              if (!cancelled) {
+                setError(`${itemFormat} 解复用失败，请检查文件编码是否为 H.264 / AAC。`);
+              }
             });
             video.addEventListener('loadedmetadata', applyResume, {once: true});
             video.addEventListener('canplay', applyResume, {once: true});
           } catch {
-            setError(`无法初始化 ${itemFormat} 解码器。`);
+            if (!cancelled) setError(`无法初始化 ${itemFormat} 解码器。`);
           }
         })
         .catch(() => {
@@ -281,6 +295,8 @@ export function useMediaEngine(
       return () => {
         cancelled = true;
         loadedSourceRef.current = null;
+        video.removeEventListener('loadedmetadata', applyResume);
+        video.removeEventListener('canplay', applyResume);
         cleanup();
       };
     }

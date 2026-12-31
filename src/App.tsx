@@ -225,6 +225,8 @@ export default function App() {
     initialLibraryRef.current = loadInitialLibrary(loadJson<string[]>(DELETED_SAMPLES_KEY, []));
   }
   const [library, setLibrary] = useState<VideoItem[]>(initialLibraryRef.current);
+  const libraryRef = useRef<VideoItem[]>(library);
+  libraryRef.current = library;
   const [folders, setFolders] = useState<MediaFolder[]>(() =>
     loadJson<MediaFolder[]>(FOLDERS_KEY, [])
   );
@@ -421,7 +423,49 @@ export default function App() {
         }));
       localStorage.setItem(LIBRARY_REFS_KEY, JSON.stringify(refs));
     } catch {
-      // ignore
+      // QuotaExceededError fallback: retry without inline base64 data-URL posters so paths/folders still persist
+      try {
+        const slimRefs = library
+          .filter(
+            (i) =>
+              i.sourceKind !== 'sample' &&
+              !(i.sourceKind === 'stream' && i.src.includes('://127.0.0.1:') && (i.src.includes('/stream/') || i.src.includes('/mpd/')))
+          )
+          .map((i) => ({
+            id: i.id,
+            title: i.title,
+            subtitle: i.subtitle,
+            src: i.sourceKind === 'stream' ? i.src : '',
+            localPath: i.localPath,
+            progressKey: i.progressKey || i.id,
+            hasFileHandle: i.hasFileHandle,
+            fileName: i.fileName,
+            poster: i.poster && !i.poster.startsWith('data:') ? i.poster : undefined,
+            format: i.format,
+            sourceKind: i.sourceKind,
+            duration: i.duration,
+            sizeBytes: i.sizeBytes,
+            resolution: i.resolution,
+            codecHint: i.codecHint,
+            addedAt: i.addedAt,
+            cached: i.cached,
+            folderId: i.folderId,
+            subtitles: i.subtitles
+              .filter((s) => s.localPath || s.url)
+              .map((s) => ({
+                id: s.id,
+                label: s.label,
+                lang: s.lang,
+                format: s.format,
+                url: s.url,
+                localPath: s.localPath,
+                cues: [],
+              })),
+          }));
+        localStorage.setItem(LIBRARY_REFS_KEY, JSON.stringify(slimRefs));
+      } catch {
+        // ignore if storage is completely unavailable
+      }
     }
   }, [library]);
 
@@ -1612,24 +1656,24 @@ export default function App() {
         }
       }
 
+      const currentLibrary = libraryRef.current;
+      const removedItems = currentLibrary.filter((i) => i.folderId && idsToRemove.has(i.folderId));
+      for (const it of removedItems) {
+        deleteFileHandle(it.id);
+        const b = blobUrlsRef.current.get(it.id);
+        if (b) {
+          URL.revokeObjectURL(b);
+          blobUrlsRef.current.delete(it.id);
+        }
+        localFilesRef.current.delete(it.id);
+      }
+      const nextLibrary = currentLibrary.filter((i) => !i.folderId || !idsToRemove.has(i.folderId));
+
       setFolders((prev) => prev.filter((f) => !idsToRemove.has(f.id)));
-      setLibrary((prev) => {
-        const removedItems = prev.filter((i) => i.folderId && idsToRemove.has(i.folderId));
-        for (const it of removedItems) {
-          deleteFileHandle(it.id);
-          const b = blobUrlsRef.current.get(it.id);
-          if (b) {
-            URL.revokeObjectURL(b);
-            blobUrlsRef.current.delete(it.id);
-          }
-          localFilesRef.current.delete(it.id);
-        }
-        const next = prev.filter((i) => !i.folderId || !idsToRemove.has(i.folderId));
-        if (removedItems.some((i) => i.id === activeId)) {
-          setActiveId(next[0]?.id || '');
-        }
-        return next;
-      });
+      setLibrary(nextLibrary);
+      if (removedItems.some((i) => i.id === activeId)) {
+        setActiveId(nextLibrary[0]?.id || '');
+      }
 
       showToast(`已从媒体库移除文件夹「${folder.name}」（未删除磁盘文件）`);
     },
@@ -1941,13 +1985,11 @@ export default function App() {
       }
       localFilesRef.current.delete(item.id);
 
-      setLibrary((prev) => {
-        const next = prev.filter((i) => i.id !== item.id);
-        if (activeId === item.id) {
-          setActiveId(next[0]?.id || '');
-        }
-        return next;
-      });
+      const nextLibrary = libraryRef.current.filter((i) => i.id !== item.id);
+      setLibrary(nextLibrary);
+      if (activeId === item.id) {
+        setActiveId(nextLibrary[0]?.id || '');
+      }
       showToast(
         item.sourceKind === 'sample'
           ? `已删除示例视频：${item.title}（可在媒体库恢复）`
@@ -1959,18 +2001,17 @@ export default function App() {
 
   const handleRestoreSamples = useCallback(() => {
     setDeletedSampleIds([]);
-    setLibrary((prev) => {
-      const existing = new Set(prev.map((i) => i.id));
-      const missing = SAMPLE_VIDEOS.filter((s) => !existing.has(s.id)).map((s) => ({
-        ...s,
-        progressKey: s.id,
-      }));
-      const merged = [...prev, ...missing];
-      if (!activeId && merged.length > 0) {
-        setActiveId(merged[0].id);
-      }
-      return merged;
-    });
+    const current = libraryRef.current;
+    const existing = new Set(current.map((i) => i.id));
+    const missing = SAMPLE_VIDEOS.filter((s) => !existing.has(s.id)).map((s) => ({
+      ...s,
+      progressKey: s.id,
+    }));
+    const merged = [...current, ...missing];
+    setLibrary(merged);
+    if (!activeId && merged.length > 0) {
+      setActiveId(merged[0].id);
+    }
     showToast('已恢复示例视频');
   }, [activeId, showToast]);
 
@@ -2145,15 +2186,29 @@ export default function App() {
   );
 
   // Always-mounted global listener so Bilibili downloads keep reporting even after closing the modal!
-  const downloadTasksRef = useRef<DownloadTask[]>(downloadTasks);
-  downloadTasksRef.current = downloadTasks;
+  const downloadMetaRef = useRef<Map<string, DownloadTask>>(new Map());
   useEffect(() => {
     if (!isTauriEnv()) return;
     let unlisten: (() => void) | undefined;
     listenBilibiliDownloadProgress((prog) => {
-      const prevTask = downloadTasksRef.current.find((t) => t.taskId === prog.taskId);
-      setDownloadTasks((prev) =>
-        prev.map((task) =>
+      const prevTask = downloadMetaRef.current.get(prog.taskId);
+      setDownloadTasks((prev) => {
+        const exists = prev.some((t) => t.taskId === prog.taskId);
+        if (!exists && prevTask) {
+          return [
+            {
+              ...prevTask,
+              status: prog.status,
+              percent: prog.status === 'done' ? 100 : prog.percent,
+              speed: prog.speed,
+              eta: prog.eta,
+              filePath: prog.filePath ?? prevTask.filePath,
+              message: prog.message ?? prevTask.message,
+            },
+            ...prev,
+          ];
+        }
+        return prev.map((task) =>
           task.taskId === prog.taskId
             ? {
                 ...task,
@@ -2165,8 +2220,8 @@ export default function App() {
                 message: prog.message ?? task.message,
               }
             : task
-        )
-      );
+        );
+      });
       if (prog.status === 'done') {
         if (prog.filePath && !prevTask?.isAudioOnly) {
           registerDownloadedVideoQuietly(prog.filePath, prevTask?.subtitle);
@@ -2213,6 +2268,8 @@ export default function App() {
         createdAt: Date.now(),
         subtitle: params.subtitle,
       };
+      // Populate synchronous metadata map BEFORE invoking Rust so fast progress events never miss title/flags
+      downloadMetaRef.current.set(taskId, newTask);
       setDownloadTasks((prev) => [newTask, ...prev]);
       try {
         await startBilibiliDownload({
@@ -2256,13 +2313,21 @@ export default function App() {
   );
 
   const handleRemoveDownloadTask = useCallback((taskId: string) => {
+    downloadMetaRef.current.delete(taskId);
     setDownloadTasks((prev) => prev.filter((t) => t.taskId !== taskId));
   }, []);
 
   const handleClearFinishedDownloads = useCallback(() => {
-    setDownloadTasks((prev) =>
-      prev.filter((t) => t.status === 'starting' || t.status === 'downloading' || t.status === 'merging')
-    );
+    setDownloadTasks((prev) => {
+      const remaining = prev.filter(
+        (t) => t.status === 'starting' || t.status === 'downloading' || t.status === 'merging'
+      );
+      const keepIds = new Set(remaining.map((t) => t.taskId));
+      for (const id of Array.from(downloadMetaRef.current.keys())) {
+        if (!keepIds.has(id)) downloadMetaRef.current.delete(id);
+      }
+      return remaining;
+    });
   }, []);
 
   const activeDownloadCount = useMemo(
@@ -2450,6 +2515,14 @@ export default function App() {
                 activeLoopRange={activeLoopRange}
                 onAddPointMarker={handleAddPointMarkerQuick}
                 onClearLoopRange={handleClearLoopRange}
+                shortcutsEnabled={
+                  isCinemaVisible &&
+                  !subtitlePanelOpen &&
+                  !castModalOpen &&
+                  !addModalOpen &&
+                  !extractModalOpen &&
+                  !downloadsOpen
+                }
               />
 
               {/* Clean Now-Playing Metadata & Quiet Utility Strip */}
