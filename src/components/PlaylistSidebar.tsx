@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useMemo, useState} from 'react';
 import {
   ArrowRight,
   Bookmark,
@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import type {SavedProgressEntry, VideoItem, VideoMarker} from '../types/media';
+import {hasDroppedDirectory} from '../utils/fileHandleStore';
 import {formatBytes, formatTime} from '../utils/format';
 import {getMarkerColor, hasCustomMarkerNote} from '../utils/markerColors';
 
@@ -84,7 +85,10 @@ export const PlaylistSidebar: React.FC<PlaylistSidebarProps> = React.memo(({
     return {pos, dur, pct};
   };
 
-  const sortedMarkers = [...markers].sort((a, b) => a.startTime - b.startTime);
+  const sortedMarkers = useMemo(
+    () => [...markers].sort((a, b) => a.startTime - b.startTime),
+    [markers]
+  );
 
   const handleQuickPoint = () => {
     onAddPointMarker(noteInput.trim() || undefined);
@@ -117,9 +121,12 @@ export const PlaylistSidebar: React.FC<PlaylistSidebarProps> = React.memo(({
         if (e.currentTarget === e.target) setIsDragOver(false);
       }}
       onDrop={(e) => {
+        setIsDragOver(false);
+        if (hasDroppedDirectory(e.dataTransfer)) {
+          return; // Bubble up to global window drop handler to keep folder structure
+        }
         e.preventDefault();
         e.stopPropagation();
-        setIsDragOver(false);
         const files = Array.from(e.dataTransfer.files || []);
         if (files.length > 0) onDropFiles(files);
       }}

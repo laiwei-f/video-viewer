@@ -76,6 +76,7 @@ interface AddMediaModalProps {
   ) => void;
   onAddLocalPaths: (paths: string[], subtitle?: SubtitleTrack) => void;
   onAddStreamUrl: (url: string, title: string, subtitle?: SubtitleTrack, poster?: string, duration?: number) => void;
+  onAddFolder?: () => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -85,6 +86,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   onAddLocalFiles,
   onAddLocalPaths,
   onAddStreamUrl,
+  onAddFolder,
   onNotify,
 }) => {
   const [tab, setTab] = useState<'local' | 'url' | 'bilibili'>('local');
@@ -512,6 +514,28 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
               </div>
             </button>
 
+            {onAddFolder && (
+              <button
+                type="button"
+                onClick={() => {
+                  resetAndClose();
+                  onAddFolder();
+                }}
+                className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.025] px-4 py-3 text-left hover:border-[#E5A93C]/50 hover:bg-white/[0.045] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <FolderOpen className="w-4.5 h-4.5 text-[#E5A93C] shrink-0" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <div className="text-xs sm:text-sm font-medium text-[#F1F2F4]">导入整个文件夹</div>
+                    <div className="text-[11px] text-[#6B7280]">
+                      视频保持收纳在文件夹内，不会散开在媒体库
+                    </div>
+                  </div>
+                </div>
+                <span className="text-xs text-[#9CA3AF] shrink-0">选择目录 ›</span>
+              </button>
+            )}
+
             {!isTauri && (
               <label className="flex items-start gap-3 rounded-xl bg-white/[0.02] px-4 py-3 cursor-pointer">
                 <input
@@ -876,6 +900,13 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
                           />
                         </div>
                       </div>
+                    )}
+
+                    {/* Notice when no direct muxed stream is available */}
+                    {!biliInfo.streamUrl && (
+                      <p className="rounded-lg bg-white/[0.03] px-2.5 py-2 text-[11px] leading-relaxed text-[#9CA3AF]">
+                        未获取到可直连播放的音视频合并流，请点击右侧「下载到本地」（自动用 ffmpeg 合并后即可播放）。
+                      </p>
                     )}
 
                     {/* Action buttons */}

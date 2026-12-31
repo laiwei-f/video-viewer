@@ -34,6 +34,7 @@ struct ProxyTarget {
 struct ProxyInner {
     port: Option<u16>,
     targets: HashMap<String, ProxyTarget>,
+    mpds: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -46,6 +47,9 @@ impl Default for BilibiliState {
     fn default() -> Self {
         let http = reqwest::Client::builder()
             .user_agent(BILI_USER_AGENT)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
+            .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -339,6 +343,13 @@ fn is_allowed_host(host: &str) -> bool {
         "bilivideo.net",
         "hdslb.com",
         "akamaized.net",
+        "acgvideo.com",
+        "biliapi.net",
+        "biliapi.com",
+        "szbdyd.com",
+        "mountaintoys.cn",
+        "bilicdn1.com",
+        "bilicdn2.com",
     ];
     allowed
         .iter()
@@ -462,7 +473,7 @@ fn register_proxy_target(state: &BilibiliState, port: u16, url: String, fallback
     let token = new_token();
     if let Ok(mut inner) = state.proxy.lock() {
         // Keep map bounded to avoid unbounded growth over long sessions
-        if inner.targets.len() > 80 {
+        if inner.targets.len() > 160 {
             inner.targets.clear();
         }
         inner.targets.insert(
@@ -474,6 +485,17 @@ fn register_proxy_target(state: &BilibiliState, port: u16, url: String, fallback
         );
     }
     format!("http://127.0.0.1:{port}/stream/{token}")
+}
+
+fn register_proxy_mpd(state: &BilibiliState, port: u16, mpd_xml: String) -> String {
+    let token = new_token();
+    if let Ok(mut inner) = state.proxy.lock() {
+        if inner.mpds.len() > 40 {
+            inner.mpds.clear();
+        }
+        inner.mpds.insert(token.clone(), mpd_xml);
+    }
+    format!("http://127.0.0.1:{port}/mpd/{token}.mpd")
 }
 
 async fn write_simple_response(
@@ -498,6 +520,7 @@ async fn handle_proxy_connection(
     proxy: Arc<Mutex<ProxyInner>>,
     http: reqwest::Client,
 ) -> Result<(), std::io::Error> {
+    let _ = stream.set_nodelay(true);
     let mut reader = TokioBufReader::new(stream);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).await? == 0 {
@@ -530,6 +553,34 @@ async fn handle_proxy_connection(
         return Ok(());
     }
 
+    if let Some(rest) = path.strip_prefix("/mpd/") {
+        let token = rest
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .strip_suffix(".mpd")
+            .unwrap_or("");
+        let xml = proxy
+            .lock()
+            .ok()
+            .and_then(|inner| inner.mpds.get(token).cloned());
+        if let Some(body) = xml {
+            let payload = if method == "HEAD" { &[][..] } else { body.as_bytes() };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(header.as_bytes()).await?;
+            if !payload.is_empty() {
+                stream.write_all(payload).await?;
+            }
+            stream.flush().await?;
+        } else {
+            write_simple_response(&mut stream, "404 Not Found", "text/plain", b"not found").await?;
+        }
+        return Ok(());
+    }
+
     let token = path
         .strip_prefix("/stream/")
         .and_then(|s| s.split('?').next())
@@ -552,7 +603,6 @@ async fn handle_proxy_connection(
     let mut req = http
         .get(&target.url)
         .header("Referer", BILI_REFERER)
-        .header("Origin", "https://www.bilibili.com")
         .header("User-Agent", BILI_USER_AGENT);
     if let Some(ref range) = range_header {
         req = req.header("Range", range);
@@ -868,6 +918,354 @@ pub async fn download_yt_dlp(
     Ok(final_path)
 }
 
+fn extract_bvid_or_aid(id: &str, url: &str) -> Option<(bool, String)> {
+    // Try id first (strip optional _pN multi-part suffix)
+    let id_base = id.split("_p").next().unwrap_or(id).trim();
+    if (id_base.starts_with("BV") || id_base.starts_with("bv"))
+        && id_base.len() >= 10
+        && id_base.len() <= 16
+        && id_base.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Some((true, id_base.to_string()));
+    }
+    if (id_base.starts_with("av") || id_base.starts_with("AV"))
+        && id_base.len() >= 3
+        && id_base[2..].chars().all(|c| c.is_ascii_digit())
+    {
+        return Some((false, id_base[2..].to_string()));
+    }
+    // Fallback: parse BV / av segment from URL
+    for seg in url.split(['/', '?', '&', '#']) {
+        if (seg.starts_with("BV") || seg.starts_with("bv"))
+            && seg.len() >= 10
+            && seg.len() <= 16
+            && seg.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Some((true, seg.to_string()));
+        }
+        if (seg.starts_with("av") || seg.starts_with("AV"))
+            && seg.len() >= 3
+            && seg[2..].chars().all(|c| c.is_ascii_digit())
+        {
+            return Some((false, seg[2..].to_string()));
+        }
+    }
+    None
+}
+
+fn extract_part_number(id: &str, url: &str) -> usize {
+    if let Some((_, p_str)) = id.rsplit_once("_p") {
+        if let Ok(p) = p_str.parse::<usize>() {
+            if p >= 1 {
+                return p;
+            }
+        }
+    }
+    if let Some(query) = url.split('?').nth(1) {
+        let query = query.split('#').next().unwrap_or(query);
+        for kv in query.split('&') {
+            if let Some(val) = kv.strip_prefix("p=") {
+                if let Ok(p) = val.parse::<usize>() {
+                    if p >= 1 {
+                        return p;
+                    }
+                }
+            }
+        }
+    }
+    1
+}
+
+async fn fetch_bilibili_muxed_mp4(
+    http: &reqwest::Client,
+    id: &str,
+    url: &str,
+) -> Option<(u32, String, String)> {
+    let (is_bvid, vid) = extract_bvid_or_aid(id, url)?;
+    let part = extract_part_number(id, url);
+
+    let view_url = if is_bvid {
+        format!("https://api.bilibili.com/x/web-interface/view?bvid={vid}")
+    } else {
+        format!("https://api.bilibili.com/x/web-interface/view?aid={vid}")
+    };
+    let view_resp = http
+        .get(&view_url)
+        .header("Referer", BILI_REFERER)
+        .header("User-Agent", BILI_USER_AGENT)
+        .send()
+        .await
+        .ok()?;
+    let view_text = view_resp.text().await.ok()?;
+    let view_json: Value = serde_json::from_str(&view_text).ok()?;
+    let data = view_json.get("data")?;
+
+    let cid = data
+        .get("pages")
+        .and_then(|v| v.as_array())
+        .and_then(|pages| pages.get(part.saturating_sub(1)))
+        .and_then(|p| p.get("cid"))
+        .or_else(|| data.get("cid"))
+        .and_then(|v| v.as_u64())?;
+
+    let play_url = if is_bvid {
+        format!(
+            "https://api.bilibili.com/x/player/playurl?bvid={vid}&cid={cid}&qn=80&fnval=1&platform=html5&high_quality=1"
+        )
+    } else {
+        format!(
+            "https://api.bilibili.com/x/player/playurl?avid={vid}&cid={cid}&qn=80&fnval=1&platform=html5&high_quality=1"
+        )
+    };
+    let play_resp = http
+        .get(&play_url)
+        .header("Referer", BILI_REFERER)
+        .header("User-Agent", BILI_USER_AGENT)
+        .send()
+        .await
+        .ok()?;
+    let play_text = play_resp.text().await.ok()?;
+    let play_json: Value = serde_json::from_str(&play_text).ok()?;
+    let p_data = play_json.get("data")?;
+    let stream = p_data
+        .get("durl")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("url"))
+        .and_then(|v| v.as_str())?;
+
+    if !is_allowed_media_url(stream) {
+        return None;
+    }
+
+    let qn = p_data.get("quality").and_then(|v| v.as_u64()).unwrap_or(64);
+    let (h, label) = match qn {
+        116 | 112 | 80 => (1080u32, "1080P".to_string()),
+        64 => (720u32, "720P".to_string()),
+        32 => (480u32, "480P".to_string()),
+        16 => (360u32, "360P".to_string()),
+        _ => (0u32, "直链 MP4".to_string()),
+    };
+
+    Some((h, stream.to_string(), label))
+}
+
+fn xml_escape_attr(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+async fn fetch_bilibili_dash_mpd(
+    state: &BilibiliState,
+    port: u16,
+    id: &str,
+    url: &str,
+    fallback_dur: Option<f64>,
+) -> Option<(String, String)> {
+    let (is_bvid, vid) = extract_bvid_or_aid(id, url)?;
+    let part = extract_part_number(id, url);
+
+    let view_url = if is_bvid {
+        format!("https://api.bilibili.com/x/web-interface/view?bvid={vid}")
+    } else {
+        format!("https://api.bilibili.com/x/web-interface/view?aid={vid}")
+    };
+    let view_resp = state
+        .http
+        .get(&view_url)
+        .header("Referer", BILI_REFERER)
+        .header("User-Agent", BILI_USER_AGENT)
+        .send()
+        .await
+        .ok()?;
+    let view_text = view_resp.text().await.ok()?;
+    let view_json: Value = serde_json::from_str(&view_text).ok()?;
+    let data = view_json.get("data")?;
+
+    let cid = data
+        .get("pages")
+        .and_then(|v| v.as_array())
+        .and_then(|pages| pages.get(part.saturating_sub(1)))
+        .and_then(|p| p.get("cid"))
+        .or_else(|| data.get("cid"))
+        .and_then(|v| v.as_u64())?;
+
+    let play_url = if is_bvid {
+        format!(
+            "https://api.bilibili.com/x/player/playurl?bvid={vid}&cid={cid}&qn=120&fnval=16&fourk=1"
+        )
+    } else {
+        format!(
+            "https://api.bilibili.com/x/player/playurl?avid={vid}&cid={cid}&qn=120&fnval=16&fourk=1"
+        )
+    };
+    let play_resp = state
+        .http
+        .get(&play_url)
+        .header("Referer", BILI_REFERER)
+        .header("User-Agent", BILI_USER_AGENT)
+        .send()
+        .await
+        .ok()?;
+    let play_text = play_resp.text().await.ok()?;
+    let play_json: Value = serde_json::from_str(&play_text).ok()?;
+    let p_data = play_json.get("data")?;
+    let dash = p_data.get("dash")?;
+
+    let dur_sec = p_data
+        .get("timelength")
+        .and_then(|v| v.as_f64())
+        .map(|ms| ms / 1000.0)
+        .or_else(|| dash.get("duration").and_then(|v| v.as_f64()))
+        .or(fallback_dur)
+        .filter(|d| d.is_finite() && *d > 0.0)?;
+
+    let raw_videos = dash.get("video").and_then(|v| v.as_array())?;
+    let raw_audios = dash.get("audio").and_then(|v| v.as_array())?;
+
+    struct DashRep {
+        id: String,
+        mime: String,
+        codecs: String,
+        bandwidth: u64,
+        width: u64,
+        height: u64,
+        init_range: String,
+        index_range: String,
+        proxy_url: String,
+        is_h264: bool,
+    }
+
+    let parse_rep = |item: &Value, fallback_mime: &str| -> Option<(String, String, String, u64, u64, u64, String, String, String, bool)> {
+        let stream_url = item
+            .get("baseUrl")
+            .or_else(|| item.get("base_url"))
+            .and_then(|v| v.as_str())?;
+        if !is_allowed_media_url(stream_url) {
+            return None;
+        }
+        let seg = item.get("SegmentBase").or_else(|| item.get("segment_base"))?;
+        let init_range = seg
+            .get("Initialization")
+            .or_else(|| seg.get("initialization"))
+            .and_then(|v| v.as_str())?
+            .to_string();
+        let index_range = seg
+            .get("indexRange")
+            .or_else(|| seg.get("index_range"))
+            .and_then(|v| v.as_str())?
+            .to_string();
+        let codecs = item.get("codecs").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let mime = item
+            .get("mimeType")
+            .or_else(|| item.get("mime_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(fallback_mime)
+            .to_string();
+        let bw = item.get("bandwidth").and_then(|v| v.as_u64()).unwrap_or(0);
+        let w = item.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+        let h = item.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+        let rid = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0).to_string();
+        let codecid = item.get("codecid").and_then(|v| v.as_u64()).unwrap_or(0);
+        let is_h264 = codecid == 7 || codecs.starts_with("avc");
+        Some((rid, mime, codecs, bw, w, h, init_range, index_range, stream_url.to_string(), is_h264))
+    };
+
+    // Prefer H.264 (codecid=7) for universal WebView2 hardware decode; pick best bitrate per height
+    let mut all_videos: Vec<_> = raw_videos
+        .iter()
+        .filter_map(|v| parse_rep(v, "video/mp4"))
+        .collect();
+    if all_videos.is_empty() {
+        return None;
+    }
+    let has_h264 = all_videos.iter().any(|v| v.9);
+    if has_h264 {
+        all_videos.retain(|v| v.9);
+    }
+    all_videos.sort_by(|a, b| b.5.cmp(&a.5).then_with(|| b.3.cmp(&a.3)));
+
+    let mut chosen_videos: Vec<DashRep> = Vec::new();
+    let mut seen_heights: Vec<u64> = Vec::new();
+    for (rid, mime, codecs, bw, w, h, init_r, idx_r, raw_u, is_h264) in all_videos {
+        if h > 0 && seen_heights.contains(&h) {
+            continue;
+        }
+        seen_heights.push(h);
+        let proxy_u = register_proxy_target(state, port, raw_u, &mime);
+        chosen_videos.push(DashRep {
+            id: format!("v-{rid}-{h}"),
+            mime,
+            codecs,
+            bandwidth: bw.max(100_000),
+            width: w,
+            height: h,
+            init_range: init_r,
+            index_range: idx_r,
+            proxy_url: proxy_u,
+            is_h264,
+        });
+        if chosen_videos.len() >= 4 {
+            break;
+        }
+    }
+    if chosen_videos.is_empty() {
+        return None;
+    }
+
+    let mut all_audios: Vec<_> = raw_audios
+        .iter()
+        .filter_map(|a| parse_rep(a, "audio/mp4"))
+        .collect();
+    if all_audios.is_empty() {
+        return None;
+    }
+    all_audios.sort_by(|a, b| b.3.cmp(&a.3));
+    let (a_rid, a_mime, a_codecs, a_bw, _, _, a_init, a_idx, a_raw_u, _) = all_audios.remove(0);
+    let a_proxy_u = register_proxy_target(state, port, a_raw_u, &a_mime);
+
+    let max_h = chosen_videos.iter().map(|v| v.height).max().unwrap_or(0);
+    let mut video_xml = String::new();
+    for v in &chosen_videos {
+        let _ = v.is_h264;
+        video_xml.push_str(&format!(
+            r#"<Representation id="{}" mimeType="{}" codecs="{}" bandwidth="{}" width="{}" height="{}"><BaseURL>{}</BaseURL><SegmentBase indexRange="{}"><Initialization range="{}"/></SegmentBase></Representation>"#,
+            xml_escape_attr(&v.id),
+            xml_escape_attr(&v.mime),
+            xml_escape_attr(&v.codecs),
+            v.bandwidth,
+            v.width,
+            v.height,
+            xml_escape_attr(&v.proxy_url),
+            xml_escape_attr(&v.index_range),
+            xml_escape_attr(&v.init_range),
+        ));
+    }
+
+    let mpd_xml = format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT{dur_sec:.3}S" minBufferTime="PT2S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011"><Period><AdaptationSet contentType="video" segmentAlignment="true" startWithSAP="1">{video_xml}</AdaptationSet><AdaptationSet contentType="audio" segmentAlignment="true" startWithSAP="1"><Representation id="a-{}" mimeType="{}" codecs="{}" bandwidth="{}"><BaseURL>{}</BaseURL><SegmentBase indexRange="{}"><Initialization range="{}"/></SegmentBase></Representation></AdaptationSet></Period></MPD>"#,
+        xml_escape_attr(&a_rid),
+        xml_escape_attr(&a_mime),
+        xml_escape_attr(&a_codecs),
+        a_bw.max(64_000),
+        xml_escape_attr(&a_proxy_u),
+        xml_escape_attr(&a_idx),
+        xml_escape_attr(&a_init),
+    );
+
+    let mpd_url = register_proxy_mpd(state, port, mpd_xml);
+    let label = if max_h > 0 {
+        format!("{max_h}P DASH 高清")
+    } else {
+        "DASH 高清".to_string()
+    };
+
+    Some((mpd_url, label))
+}
+
 #[tauri::command]
 pub async fn parse_bilibili_video(
     state: State<'_, BilibiliState>,
@@ -1079,12 +1477,45 @@ pub async fn parse_bilibili_video(
 
     let port = ensure_proxy_port(&state).await?;
 
-    let (stream_url, stream_label) = match best_muxed {
-        Some((_, u, label)) => (
-            Some(register_proxy_target(&state, port, u, "video/mp4")),
-            Some(label),
-        ),
-        None => (None, None),
+    // Priority 1: Local MPEG-DASH MPD stream (up to 1080P H.264 + native high-quality AAC, zero disk copy, instant seek)
+    let page_url = json
+        .get("webpage_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&normalized);
+
+    let (stream_url, stream_label) = match fetch_bilibili_dash_mpd(&state, port, &id, page_url, duration).await {
+        Some((mpd_url, label)) => (Some(mpd_url), Some(label)),
+        None => {
+            // Priority 2: Direct muxed stream reported by yt-dlp
+            if best_muxed.is_none() {
+                let top_v = json.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+                let top_a = json.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+                if top_v != "none" && top_a != "none" {
+                    if let Some(u) = json.get("url").and_then(|v| v.as_str()) {
+                        if is_allowed_media_url(u) {
+                            let h = json.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                            let label = if h > 0 {
+                                format!("{h}P")
+                            } else {
+                                "直链 MP4".to_string()
+                            };
+                            best_muxed = Some((h, u.to_string(), label));
+                        }
+                    }
+                }
+            }
+            // Priority 3: HTML5 playurl muxed MP4 fallback
+            if best_muxed.is_none() {
+                best_muxed = fetch_bilibili_muxed_mp4(&state.http, &id, page_url).await;
+            }
+            match best_muxed {
+                Some((_, u, label)) => (
+                    Some(register_proxy_target(&state, port, u, "video/mp4")),
+                    Some(label),
+                ),
+                None => (None, None),
+            }
+        }
     };
 
     let cover_url = raw_cover

@@ -44,6 +44,7 @@ import type {
   AppSection,
   AspectRatioMode,
   CacheProgress,
+  MediaFolder,
   PlaybackPreferences,
   SavedProgressEntry,
   SubtitleStyle,
@@ -54,9 +55,13 @@ import type {
 import {
   deleteFileHandle,
   getFileHandle,
+  type PickedDirectoryEntry,
+  pickLocalDirectoryWithHandles,
   pickLocalFilesWithHandles,
+  readDroppedItems,
   readFileFromStoredHandle,
   saveFileHandle,
+  supportsDirectoryPicker,
   supportsFileSystemAccess,
 } from './utils/fileHandleStore';
 import {
@@ -82,16 +87,20 @@ import {
   getBaseNameFromPath,
   getFileSignatureKey,
   getLocalFileSize,
+  isLocalDirectory,
   isTauriEnv,
   listenTauriDragDrop,
   normalizePathKey,
+  pickDirectoryDialog,
   readLocalSubtitleFromPath,
+  scanLocalFolder,
 } from './utils/tauriBridge';
 import {queueVideoCoverExtraction} from './utils/thumbnailExtractor';
 
 const PREFS_KEY = 'purereel_prefs_v2';
 const PROGRESS_KEY = 'purereel_progress_v2';
 const LIBRARY_REFS_KEY = 'purereel_library_refs_v2';
+const FOLDERS_KEY = 'purereel_folders_v1';
 const DELETED_SAMPLES_KEY = 'purereel_deleted_samples_v1';
 const MARKERS_KEY = 'purereel_markers_v1';
 const LEGACY_POSITIONS_KEY = 'purereel_positions_v1';
@@ -211,6 +220,10 @@ export default function App() {
     initialLibraryRef.current = loadInitialLibrary(loadJson<string[]>(DELETED_SAMPLES_KEY, []));
   }
   const [library, setLibrary] = useState<VideoItem[]>(initialLibraryRef.current);
+  const [folders, setFolders] = useState<MediaFolder[]>(() =>
+    loadJson<MediaFolder[]>(FOLDERS_KEY, [])
+  );
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const [activeId, setActiveId] = useState<string>(() => initialLibraryRef.current?.[0]?.id || '');
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
   const [reloadSeed, setReloadSeed] = useState(0);
@@ -346,6 +359,14 @@ export default function App() {
   }, [markers]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(FOLDERS_KEY, JSON.stringify(folders));
+    } catch {
+      // ignore
+    }
+  }, [folders]);
+
+  useEffect(() => {
     return () => {
       flushProgressToStorage();
     };
@@ -355,7 +376,11 @@ export default function App() {
   useEffect(() => {
     try {
       const refs = library
-        .filter((i) => i.sourceKind !== 'sample' && !(i.sourceKind === 'stream' && i.src.includes('://127.0.0.1:') && i.src.includes('/stream/')))
+        .filter(
+          (i) =>
+            i.sourceKind !== 'sample' &&
+            !(i.sourceKind === 'stream' && i.src.includes('://127.0.0.1:') && (i.src.includes('/stream/') || i.src.includes('/mpd/')))
+        )
         .map((i) => ({
           id: i.id,
           title: i.title,
@@ -374,6 +399,7 @@ export default function App() {
           codecHint: i.codecHint,
           addedAt: i.addedAt,
           cached: i.cached,
+          folderId: i.folderId,
           subtitles: i.subtitles
             .filter((s) => s.localPath || s.url)
             .map((s) => ({
@@ -635,16 +661,28 @@ export default function App() {
 
   const playNext = useCallback(() => {
     if (library.length === 0) return;
-    const idx = library.findIndex((i) => i.id === activeId);
-    const nextIdx = (idx + 1) % library.length;
-    selectVideo(library[nextIdx], true);
+    const current = library.find((i) => i.id === activeId);
+    const scope =
+      current?.folderId
+        ? library.filter((i) => i.folderId === current.folderId)
+        : library;
+    const pool = scope.length > 0 ? scope : library;
+    const idx = pool.findIndex((i) => i.id === activeId);
+    const nextIdx = (idx + 1) % pool.length;
+    selectVideo(pool[nextIdx], true);
   }, [library, activeId, selectVideo]);
 
   const playPrev = useCallback(() => {
     if (library.length === 0) return;
-    const idx = library.findIndex((i) => i.id === activeId);
-    const prevIdx = (idx - 1 + library.length) % library.length;
-    selectVideo(library[prevIdx], true);
+    const current = library.find((i) => i.id === activeId);
+    const scope =
+      current?.folderId
+        ? library.filter((i) => i.folderId === current.folderId)
+        : library;
+    const pool = scope.length > 0 ? scope : library;
+    const idx = pool.findIndex((i) => i.id === activeId);
+    const prevIdx = (idx - 1 + pool.length) % pool.length;
+    selectVideo(pool[prevIdx], true);
   }, [library, activeId, selectVideo]);
 
   // Stable refs so <video> event listeners attach EXACTLY ONCE on mount (zero teardown churn!)
@@ -1233,11 +1271,392 @@ export default function App() {
     showToast('已清空全部离线缓存');
   }, [library, refreshStorageUsage, showToast]);
 
+  // Import a local directory in Tauri desktop app, keeping videos neatly inside folder/subfolders
+  const importDesktopFolder = useCallback(
+    async (dirPath: string, switchToLibrary = true, isRefresh = false) => {
+      try {
+        const scanned = await scanLocalFolder(dirPath);
+        const now = Date.now();
+        const rootNorm = normalizePathKey(scanned.rootPath).replace(/^path:/, '');
+        const rootFolderId = `folder:${rootNorm}`;
+
+        const nextFoldersMap = new Map<string, MediaFolder>();
+        nextFoldersMap.set(rootFolderId, {
+          id: rootFolderId,
+          name: scanned.rootName || getBaseNameFromPath(scanned.rootPath),
+          localPath: scanned.rootPath,
+          addedAt: now,
+        });
+
+        const sortedFiles = [...scanned.files].sort((a, b) => {
+          const dirCmp = a.relativeDir.localeCompare(b.relativeDir, 'zh-CN', {numeric: true});
+          if (dirCmp !== 0) return dirCmp;
+          return a.fileName.localeCompare(b.fileName, 'zh-CN', {numeric: true});
+        });
+
+        const folderItems: VideoItem[] = [];
+        for (const f of sortedFiles) {
+          let targetFolderId = rootFolderId;
+          if (f.relativeDir) {
+            const parts = f.relativeDir.split('/').filter(Boolean);
+            let accRel = '';
+            let parentId = rootFolderId;
+            for (const seg of parts) {
+              accRel = accRel ? `${accRel}/${seg}` : seg;
+              const subId = `folder:${rootNorm}/${accRel.toLowerCase()}`;
+              if (!nextFoldersMap.has(subId)) {
+                const subLocalPath = `${scanned.rootPath.replace(/[\\/]+$/, '')}${
+                  scanned.rootPath.includes('\\') ? '\\' : '/'
+                }${accRel.replace(/\//g, scanned.rootPath.includes('\\') ? '\\' : '/')}`;
+                nextFoldersMap.set(subId, {
+                  id: subId,
+                  name: seg,
+                  localPath: subLocalPath,
+                  parentId,
+                  addedAt: now,
+                });
+              }
+              parentId = subId;
+            }
+            targetFolderId = parentId;
+          }
+
+          const format = detectVideoFormat(f.fileName);
+          const sigKey = normalizePathKey(f.path);
+          const savedPos = progressMapRef.current[sigKey];
+          folderItems.push({
+            id: sigKey,
+            progressKey: sigKey,
+            title: getDisplayTitleFromName(f.fileName),
+            subtitle: `本地路径 · ${format}`,
+            src: '',
+            localPath: f.path,
+            fileName: f.fileName,
+            format: format === 'UNKNOWN' ? 'MP4' : format,
+            sourceKind: 'local',
+            sizeBytes: f.sizeBytes || undefined,
+            duration: savedPos?.duration,
+            codecHint: format,
+            subtitles: [],
+            addedAt: now,
+            needsRebind: false,
+            folderId: targetFolderId,
+          });
+        }
+
+        const newFolders = Array.from(nextFoldersMap.values());
+        setFolders((prev) => {
+          const map = new Map(prev.map((fd) => [fd.id, fd]));
+          for (const fd of newFolders) {
+            const existing = map.get(fd.id);
+            map.set(fd.id, existing ? {...existing, name: fd.name, localPath: fd.localPath, parentId: fd.parentId} : fd);
+          }
+          return Array.from(map.values());
+        });
+
+        setLibrary((prev) => {
+          const byId = new Map(prev.map((i) => [i.id, i]));
+          for (const item of folderItems) {
+            const existing = byId.get(item.id);
+            byId.set(
+              item.id,
+              existing
+                ? {
+                    ...existing,
+                    ...item,
+                    poster: existing.poster,
+                    duration: existing.duration || item.duration,
+                    resolution: existing.resolution,
+                    subtitles: existing.subtitles,
+                  }
+                : item
+            );
+          }
+          return Array.from(byId.values());
+        });
+
+        if (switchToLibrary) {
+          setSection('library');
+        }
+
+        // Extract thumbnails in background (cap immediate batch so very large folders stay snappy)
+        const previewBatch = folderItems.slice(0, 24);
+        for (const item of previewBatch) {
+          if (item.localPath) {
+            convertLocalPathToUrl(item.localPath)
+              .then((url) => scheduleCoverExtraction(item.id, url))
+              .catch(() => {});
+          }
+        }
+
+        const truncatedNote = scanned.truncated ? '（已达单次扫描上限 1000 个）' : '';
+        showToast(
+          isRefresh
+            ? `已刷新「${scanned.rootName}」，共 ${folderItems.length} 个视频${truncatedNote}`
+            : `已添加文件夹「${scanned.rootName}」（${folderItems.length} 个视频）${truncatedNote}`
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '扫描文件夹失败');
+      }
+    },
+    [scheduleCoverExtraction, showToast]
+  );
+
+  // Import a directory in Web browser (via showDirectoryPicker or <input webkitdirectory>)
+  const importWebFolderEntries = useCallback(
+    async (rootName: string, entries: PickedDirectoryEntry[], truncated = false) => {
+      if (entries.length === 0) {
+        showToast('该文件夹内未找到支持的视频文件');
+        return;
+      }
+      const now = Date.now();
+      const rootSlug = rootName.trim().toLowerCase().replace(/\s+/g, '-') || `dir-${now}`;
+      const rootFolderId = `folder:web:${rootSlug}`;
+
+      const nextFoldersMap = new Map<string, MediaFolder>();
+      nextFoldersMap.set(rootFolderId, {
+        id: rootFolderId,
+        name: rootName,
+        addedAt: now,
+      });
+
+      const sortedEntries = [...entries].sort((a, b) => {
+        const dirCmp = a.relativeDir.localeCompare(b.relativeDir, 'zh-CN', {numeric: true});
+        if (dirCmp !== 0) return dirCmp;
+        return a.file.name.localeCompare(b.file.name, 'zh-CN', {numeric: true});
+      });
+
+      const newItems: VideoItem[] = [];
+      for (const entry of sortedEntries) {
+        let targetFolderId = rootFolderId;
+        if (entry.relativeDir) {
+          const parts = entry.relativeDir.split('/').filter(Boolean);
+          let accRel = '';
+          let parentId = rootFolderId;
+          for (const seg of parts) {
+            accRel = accRel ? `${accRel}/${seg}` : seg;
+            const subId = `folder:web:${rootSlug}/${accRel.toLowerCase()}`;
+            if (!nextFoldersMap.has(subId)) {
+              nextFoldersMap.set(subId, {
+                id: subId,
+                name: seg,
+                parentId,
+                addedAt: now,
+              });
+            }
+            parentId = subId;
+          }
+          targetFolderId = parentId;
+        }
+
+        const file = entry.file;
+        const format = detectVideoFormat(file.name, file.type);
+        const sigKey = getFileSignatureKey(file);
+        const existingBlob = blobUrlsRef.current.get(sigKey);
+        if (existingBlob) URL.revokeObjectURL(existingBlob);
+        const blobUrl = URL.createObjectURL(file);
+        blobUrlsRef.current.set(sigKey, blobUrl);
+        localFilesRef.current.set(sigKey, file);
+
+        if (entry.handle) {
+          saveFileHandle(sigKey, entry.handle);
+        }
+
+        const savedPos = progressMapRef.current[sigKey];
+        newItems.push({
+          id: sigKey,
+          progressKey: sigKey,
+          title: getDisplayTitleFromName(file.name),
+          subtitle: `本地引用 · ${format}`,
+          src: blobUrl,
+          fileName: file.name,
+          hasFileHandle: Boolean(entry.handle),
+          needsRebind: false,
+          format: format === 'UNKNOWN' ? 'MP4' : format,
+          sourceKind: 'local',
+          sizeBytes: file.size,
+          duration: savedPos?.duration,
+          codecHint: file.type || format,
+          subtitles: [],
+          addedAt: now,
+          folderId: targetFolderId,
+        });
+      }
+
+      const newFolders = Array.from(nextFoldersMap.values());
+      setFolders((prev) => {
+        const map = new Map(prev.map((fd) => [fd.id, fd]));
+        for (const fd of newFolders) {
+          const existing = map.get(fd.id);
+          map.set(fd.id, existing ? {...existing, name: fd.name, parentId: fd.parentId} : fd);
+        }
+        return Array.from(map.values());
+      });
+
+      setLibrary((prev) => {
+        const byId = new Map(prev.map((i) => [i.id, i]));
+        for (const item of newItems) {
+          const existing = byId.get(item.id);
+          byId.set(
+            item.id,
+            existing
+              ? {
+                  ...existing,
+                  ...item,
+                  poster: existing.poster,
+                  duration: existing.duration || item.duration,
+                  subtitles: existing.subtitles,
+                }
+              : item
+          );
+        }
+        return Array.from(byId.values());
+      });
+
+      setSection('library');
+      for (const item of newItems.slice(0, 24)) {
+        if (item.src) scheduleCoverExtraction(item.id, item.src);
+      }
+
+      const truncatedNote = truncated ? '（已达单次扫描上限 1000 个）' : '';
+      showToast(`已添加文件夹「${rootName}」（${newItems.length} 个视频）${truncatedNote}`);
+    },
+    [scheduleCoverExtraction, showToast]
+  );
+
+  const handleAddFolder = useCallback(async () => {
+    if (isTauriEnv()) {
+      try {
+        const dirPath = await pickDirectoryDialog('选择要添加到媒体库的视频文件夹');
+        if (dirPath) {
+          await importDesktopFolder(dirPath, true);
+        }
+      } catch {
+        showToast('无法打开系统文件夹选择对话框');
+      }
+      return;
+    }
+
+    if (supportsDirectoryPicker()) {
+      try {
+        const result = await pickLocalDirectoryWithHandles();
+        if (result) {
+          await importWebFolderEntries(result.rootName, result.entries, result.truncated);
+        }
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+      }
+    }
+
+    folderInputRef.current?.click();
+  }, [importDesktopFolder, importWebFolderEntries, showToast]);
+
+  const handleWebFolderInputChange = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const allFiles = Array.from(e.target.files || []);
+      e.target.value = '';
+      if (allFiles.length === 0) return;
+
+      const videoExtRe = /\.(mp4|mkv|webm|mov|m4v|flv|ts|m2ts|mts|ogv|ogg|avi)$/i;
+      const firstRel = (allFiles[0] as File & {webkitRelativePath?: string}).webkitRelativePath || '';
+      const rootName = firstRel.split('/')[0] || '导入文件夹';
+
+      const entries: PickedDirectoryEntry[] = [];
+      let truncated = false;
+      for (const file of allFiles) {
+        if (!videoExtRe.test(file.name)) continue;
+        if (entries.length >= 1000) {
+          truncated = true;
+          break;
+        }
+        const rel = (file as File & {webkitRelativePath?: string}).webkitRelativePath || '';
+        const parts = rel.split('/').filter(Boolean);
+        // Drop root folder name (parts[0]) and filename (parts[last])
+        const relativeDir = parts.length > 2 ? parts.slice(1, -1).join('/') : '';
+        entries.push({file, relativeDir});
+      }
+
+      await importWebFolderEntries(rootName, entries, truncated);
+    },
+    [importWebFolderEntries]
+  );
+
+  const handleRefreshFolder = useCallback(
+    async (folder: MediaFolder) => {
+      if (!folder.localPath || !isTauriEnv()) return;
+      await importDesktopFolder(folder.localPath, false, true);
+    },
+    [importDesktopFolder]
+  );
+
+  const handleRemoveFolder = useCallback(
+    (folder: MediaFolder) => {
+      // Collect folder and all nested subfolders
+      const idsToRemove = new Set<string>([folder.id]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const f of folders) {
+          if (f.parentId && idsToRemove.has(f.parentId) && !idsToRemove.has(f.id)) {
+            idsToRemove.add(f.id);
+            changed = true;
+          }
+        }
+      }
+
+      setFolders((prev) => prev.filter((f) => !idsToRemove.has(f.id)));
+      setLibrary((prev) => {
+        const removedItems = prev.filter((i) => i.folderId && idsToRemove.has(i.folderId));
+        for (const it of removedItems) {
+          deleteFileHandle(it.id);
+          const b = blobUrlsRef.current.get(it.id);
+          if (b) {
+            URL.revokeObjectURL(b);
+            blobUrlsRef.current.delete(it.id);
+          }
+          localFilesRef.current.delete(it.id);
+        }
+        const next = prev.filter((i) => !i.folderId || !idsToRemove.has(i.folderId));
+        if (removedItems.some((i) => i.id === activeId)) {
+          setActiveId(next[0]?.id || '');
+        }
+        return next;
+      });
+
+      showToast(`已从媒体库移除文件夹「${folder.name}」（未删除磁盘文件）`);
+    },
+    [activeId, folders, showToast]
+  );
+
+  const handlePlayFolder = useCallback(
+    (folderVideos: VideoItem[]) => {
+      if (folderVideos.length === 0) return;
+      selectVideo(folderVideos[0], true);
+    },
+    [selectVideo]
+  );
+
   // Add local filesystem paths in Tauri Windows EXE — ZERO COPY, persistent across restarts!
   const handleAddLocalPaths = useCallback(
     async (paths: string[], subtitle?: SubtitleTrack) => {
-      const subPaths = paths.filter((p) => /\.(srt|vtt|ass|ssa)$/i.test(p));
-      const videoPaths = paths.filter((p) => !/\.(srt|vtt|ass|ssa)$/i.test(p));
+      const dirPaths: string[] = [];
+      const filePaths: string[] = [];
+      if (isTauriEnv()) {
+        for (const p of paths) {
+          if (await isLocalDirectory(p)) dirPaths.push(p);
+          else filePaths.push(p);
+        }
+      } else {
+        filePaths.push(...paths);
+      }
+
+      for (const dir of dirPaths) {
+        await importDesktopFolder(dir, filePaths.length === 0);
+      }
+
+      const subPaths = filePaths.filter((p) => /\.(srt|vtt|ass|ssa)$/i.test(p));
+      const videoPaths = filePaths.filter((p) => !/\.(srt|vtt|ass|ssa)$/i.test(p));
 
       for (const sp of subPaths) {
         await handleUploadSubtitlePath(sp);
@@ -1314,7 +1733,7 @@ export default function App() {
           : `已加入 ${addedItems.length} 个本地视频（仅记录路径）`
       );
     },
-    [handleUploadSubtitlePath, progressMap, scheduleCoverExtraction, selectVideo, showToast]
+    [handleUploadSubtitlePath, importDesktopFolder, progressMap, scheduleCoverExtraction, selectVideo, showToast]
   );
 
   // Add local files in Web browser — ZERO COPY by default! Uses deterministic signature to resume progress next time
@@ -1584,12 +2003,21 @@ export default function App() {
     };
     const onDrop = (e: DragEvent) => {
       if (isTauriEnv()) return;
-      if (!e.dataTransfer?.files?.length) return;
+      const dt = e.dataTransfer;
+      if (!dt || (!dt.files?.length && !dt.items?.length)) return;
       e.preventDefault();
       dragDepthRef.current = 0;
       setIsGlobalDragging(false);
-      const files = Array.from(e.dataTransfer.files);
-      handleAddLocalFiles(files, false);
+      // Capture entries synchronously inside drop handler before traversing folders asynchronously
+      const dropPromise = readDroppedItems(dt);
+      dropPromise.then(async ({files, folders: droppedFolders}) => {
+        for (const df of droppedFolders) {
+          await importWebFolderEntries(df.rootName, df.entries, df.truncated);
+        }
+        if (files.length > 0) {
+          await handleAddLocalFiles(files, false);
+        }
+      });
     };
 
     window.addEventListener('dragenter', onDragEnter);
@@ -1604,7 +2032,7 @@ export default function App() {
       window.removeEventListener('dragleave', onDragLeave);
       window.removeEventListener('drop', onDrop);
     };
-  }, [handleAddLocalFiles, handleAddLocalPaths]);
+  }, [handleAddLocalFiles, handleAddLocalPaths, importWebFolderEntries]);
 
   // Component-level drop handler (player stage & sidebar)
   const handleDirectDropFiles = useCallback(
@@ -1650,6 +2078,17 @@ export default function App() {
       theme: prev.theme === 'paper' ? 'dark' : 'paper',
     }));
   }, []);
+
+  const handleSelectPlaylistVideo = useCallback(
+    (item: VideoItem) => selectVideo(item, true),
+    [selectVideo]
+  );
+
+  const handleOpenAddModal = useCallback(() => {
+    setAddModalOpen(true);
+  }, []);
+
+  const currentSecond = Math.floor(currentTime);
 
   return (
     <div className="theme-shell min-h-screen bg-[#0A0B0D] text-[#F1F2F4] flex flex-col">
@@ -1992,13 +2431,13 @@ export default function App() {
                 progressMap={progressMap}
                 cachedIds={cachedIds}
                 markers={activeMarkers}
-                currentTime={currentTime}
+                currentTime={currentSecond}
                 pendingRangeStart={pendingRangeStart}
                 deletedSampleCount={deletedSampleIds.length}
                 onRestoreSamples={handleRestoreSamples}
-                onSelectVideo={(item) => selectVideo(item, true)}
+                onSelectVideo={handleSelectPlaylistVideo}
                 onRemoveItem={handleRemoveItem}
-                onOpenAddModal={() => setAddModalOpen(true)}
+                onOpenAddModal={handleOpenAddModal}
                 onCollapse={handleTogglePlaylist}
                 onDropFiles={handleDirectDropFiles}
                 onAddPointMarker={handleAddPointMarker}
@@ -2022,7 +2461,7 @@ export default function App() {
                   媒体库
                 </h1>
                 <p className="mt-1.5 text-sm text-[#9CA3AF]">
-                  导入本地视频时仅记录地址、封面与播放进度，不复制原文件；示例视频也可随时删除或恢复。
+                  导入本地视频或文件夹时仅记录地址、封面与播放进度，不复制原文件；文件夹内视频将保持收纳。
                 </p>
               </div>
               <button
@@ -2036,6 +2475,7 @@ export default function App() {
             </div>
             <MediaLibrary
               items={library}
+              folders={folders}
               activeId={activeId}
               cachedIds={cachedIds}
               cacheProgressMap={cacheProgressMap}
@@ -2045,8 +2485,12 @@ export default function App() {
               deletedSampleCount={deletedSampleIds.length}
               onRestoreSamples={handleRestoreSamples}
               onSelectVideo={(item) => selectVideo(item, true)}
+              onPlayFolder={handlePlayFolder}
               onCacheToggle={handleCacheToggle}
               onRemoveItem={handleRemoveItem}
+              onAddFolder={handleAddFolder}
+              onRefreshFolder={handleRefreshFolder}
+              onRemoveFolder={handleRemoveFolder}
               onOpenAddModal={() => setAddModalOpen(true)}
             />
           </div>
@@ -2180,9 +2624,9 @@ export default function App() {
         <div className="pointer-events-none fixed inset-0 z-50 flex flex-col items-center justify-center bg-[#0A0B0D]/82 backdrop-blur-sm p-6">
           <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[#E5A93C] bg-[#121418]/90 px-10 py-12 text-center shadow-2xl">
             <Upload className="w-10 h-10 text-[#E5A93C]" aria-hidden="true" />
-            <p className="mt-4 text-lg font-semibold text-[#F1F2F4]">松开即可导入播放</p>
+            <p className="mt-4 text-lg font-semibold text-[#F1F2F4]">松开即可导入播放或收纳</p>
             <p className="mt-1.5 text-sm text-[#9CA3AF]">
-              支持视频（MP4 / MKV / WebM / MOV / FLV）与字幕（SRT / VTT / ASS）
+              支持视频、整个文件夹（自动保持目录结构）与字幕文件
             </p>
             <p className="mt-1 text-xs text-[#6B7280]">
               仅记录文件地址与播放进度，不会复制原文件
@@ -2243,7 +2687,18 @@ export default function App() {
         onAddLocalFiles={handleAddLocalFiles}
         onAddLocalPaths={handleAddLocalPaths}
         onAddStreamUrl={handleAddStreamUrl}
+        onAddFolder={handleAddFolder}
         onNotify={showToast}
+      />
+
+      {/* Hidden fallback directory picker for browsers without showDirectoryPicker */}
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        onChange={handleWebFolderInputChange}
+        className="hidden"
+        {...({webkitdirectory: '', directory: ''} as React.InputHTMLAttributes<HTMLInputElement>)}
       />
 
       <ExtractAudioModal

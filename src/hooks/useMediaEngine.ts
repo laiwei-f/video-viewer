@@ -193,6 +193,16 @@ export function useMediaEngine(
             setEngineName('dash.js');
             const player = dashjs.MediaPlayer().create();
             dashRef.current = player;
+            player.updateSettings({
+              streaming: {
+                buffer: {
+                  fastSwitchEnabled: true,
+                  bufferTimeAtTopQuality: 20,
+                  bufferTimeDefault: 12,
+                  bufferToKeep: 20,
+                },
+              },
+            });
             player.initialize(video, resolvedSrc, false);
             player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
               applyResume();

@@ -31,6 +31,7 @@ import type {
   VideoItem,
   VideoMarker,
 } from '../types/media';
+import {hasDroppedDirectory} from '../utils/fileHandleStore';
 import {formatTime, isStreamOnlyFormat} from '../utils/format';
 import {getMarkerColor, hasCustomMarkerNote} from '../utils/markerColors';
 import {findActiveCues} from '../utils/subtitleParser';
@@ -352,6 +353,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setHoverTime(ratio * duration);
   };
 
+  const rangeMarkers = useMemo(
+    () => markers.filter((m) => m.type === 'range' && m.endTime !== undefined && m.endTime > m.startTime),
+    [markers]
+  );
+
+  const pointMarkers = useMemo(
+    () => markers.filter((m) => m.type === 'point'),
+    [markers]
+  );
+
   const hoveredMarker = useMemo(() => {
     if (hoverTime === null || !duration || markers.length === 0) return null;
     const tol = Math.max(0.6, duration * 0.018);
@@ -380,9 +391,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    setIsDraggingStage(false);
+    if (hasDroppedDirectory(e.dataTransfer)) {
+      return; // Bubble up to global window drop handler to keep folder structure
+    }
     e.preventDefault();
     e.stopPropagation();
-    setIsDraggingStage(false);
     const files = Array.from(e.dataTransfer.files || []);
     if (files.length) onDropFiles(files);
   };
@@ -717,7 +731,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           type="button"
           onClick={onTogglePlay}
           aria-label="播放"
-          className={`absolute left-1/2 top-1/2 z-20 flex h-16 w-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-[#F1F2F4] backdrop-blur-sm border border-white/15 hover:bg-[#E5A93C] hover:text-[#0A0B0D] hover:border-transparent transition-all duration-200 cursor-pointer ${
+          className={`absolute left-1/2 top-1/2 z-20 flex h-16 w-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/60 text-[#F1F2F4] border border-white/15 hover:bg-[#E5A93C] hover:text-[#0A0B0D] hover:border-transparent transition-all duration-200 cursor-pointer ${
             showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
@@ -786,12 +800,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           )}
 
           {/* Range marker track sitting distinctly above the playback bar */}
-          {duration > 0 &&
-            markers.some((m) => m.type === 'range' && m.endTime !== undefined && m.endTime > m.startTime) && (
+          {duration > 0 && rangeMarkers.length > 0 && (
               <div className="pointer-events-none absolute inset-x-0 top-[2px] h-[5px]">
-                {markers
-                  .filter((m) => m.type === 'range' && m.endTime !== undefined && m.endTime > m.startTime)
-                  .map((m) => {
+                {rangeMarkers.map((m) => {
                     const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
                     const right = Math.max(left, Math.min(100, ((m.endTime as number) / duration) * 100));
                     const color = getMarkerColor(m);
@@ -820,9 +831,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             />
             {/* Range marker translucent fill + crisp start/end boundary ticks on track */}
             {duration > 0 &&
-              markers
-                .filter((m) => m.type === 'range' && m.endTime !== undefined && m.endTime > m.startTime)
-                .map((m) => {
+              rangeMarkers.map((m) => {
                   const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
                   const right = Math.max(left, Math.min(100, ((m.endTime as number) / duration) * 100));
                   const color = getMarkerColor(m);
@@ -845,9 +854,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             />
             {/* Point marker pins */}
             {duration > 0 &&
-              markers
-                .filter((m) => m.type === 'point')
-                .map((m) => {
+              pointMarkers.map((m) => {
                   const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
                   return (
                     <div
@@ -972,7 +979,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   {activeQuality === -1 ? '自动' : qualities[activeQuality]?.label || '自动'}
                 </button>
                 {openMenu === 'quality' && (
-                  <div className="absolute right-0 bottom-12 w-32 rounded-xl bg-[#14171D]/95 border border-white/10 p-1.5 backdrop-blur-md shadow-2xl">
+                  <div className="absolute right-0 bottom-12 w-32 rounded-xl bg-[#14171D]/95 border border-white/10 p-1.5 shadow-2xl">
                     <button
                       type="button"
                       onClick={() => {
@@ -1023,7 +1030,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </button>
 
               {openMenu === 'speed' && (
-                <div className="absolute right-0 bottom-12 w-56 rounded-xl bg-[#14171D]/95 border border-white/10 p-3 backdrop-blur-md shadow-2xl">
+                <div className="absolute right-0 bottom-12 w-56 rounded-xl bg-[#14171D]/95 border border-white/10 p-3 shadow-2xl">
                   <div className="flex items-center justify-between text-xs mb-2">
                     <span className="text-[#9CA3AF]">播放速度</span>
                     <span className="font-mono-num font-medium text-[#E5A93C]">{playbackRate.toFixed(2)}×</span>
@@ -1090,7 +1097,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 <SlidersHorizontal className="w-4 h-4" />
               </button>
               {openMenu === 'settings' && (
-                <div className="absolute right-0 bottom-12 w-40 rounded-xl bg-[#14171D]/95 border border-white/10 p-1.5 backdrop-blur-md shadow-2xl">
+                <div className="absolute right-0 bottom-12 w-40 rounded-xl bg-[#14171D]/95 border border-white/10 p-1.5 shadow-2xl">
                   <div className="px-2.5 py-1.5 text-[11px] text-[#6B7280]">画面比例</div>
                   {ASPECT_OPTIONS.map((opt) => (
                     <button

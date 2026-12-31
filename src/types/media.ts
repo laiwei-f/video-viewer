@@ -74,6 +74,18 @@ export interface VideoItem {
   lastPosition?: number;
   cached?: boolean;
   isOfflineStreamable?: boolean;
+  /** Optional MediaFolder ID this video belongs to */
+  folderId?: string;
+}
+
+export interface MediaFolder {
+  id: string;
+  name: string;
+  /** Real filesystem directory path in Tauri desktop app */
+  localPath?: string;
+  /** Parent folder ID for nested subfolders (undefined = root level) */
+  parentId?: string;
+  addedAt: number;
 }
 
 export interface CachedMediaRecord {

@@ -13,6 +13,20 @@ export async function convertLocalPathToUrl(filePath: string): Promise<string> {
   return convertFileSrc(filePath);
 }
 
+export interface ScannedFolderFile {
+  path: string;
+  fileName: string;
+  relativeDir: string;
+  sizeBytes: number;
+}
+
+export interface ScannedFolder {
+  rootPath: string;
+  rootName: string;
+  files: ScannedFolderFile[];
+  truncated: boolean;
+}
+
 export async function getLocalFileSize(filePath: string): Promise<number | undefined> {
   if (!isTauriEnv()) return undefined;
   try {
@@ -22,6 +36,21 @@ export async function getLocalFileSize(filePath: string): Promise<number | undef
   } catch {
     return undefined;
   }
+}
+
+export async function isLocalDirectory(path: string): Promise<boolean> {
+  if (!isTauriEnv()) return false;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    return await invoke<boolean>('is_local_directory', {path});
+  } catch {
+    return false;
+  }
+}
+
+export async function scanLocalFolder(path: string): Promise<ScannedFolder> {
+  const {invoke} = await import('@tauri-apps/api/core');
+  return invoke<ScannedFolder>('scan_local_folder', {path});
 }
 
 export async function readLocalSubtitleFromPath(filePath: string): Promise<SubtitleTrack> {
