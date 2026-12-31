@@ -1,4 +1,4 @@
-import {useEffect} from 'react';
+import {useEffect, useRef} from 'react';
 import type {VideoItem} from '../types/media';
 
 interface UseMediaSessionParams {
@@ -13,8 +13,9 @@ interface UseMediaSessionParams {
 }
 
 /**
- * Integrates the W3C Media Session API so playback continues with lock-screen,
- * notification shade, and hardware media key controls during background playback.
+ * Integrates the W3C Media Session API without spamming OS IPC on every
+ * continuous timeupdate frame (only syncs position on seek, pause/play, rate,
+ * or once every ~2.5s).
  */
 export function useMediaSession({
   item,
@@ -26,13 +27,29 @@ export function useMediaSession({
   onPrev,
   onNext,
 }: UseMediaSessionParams) {
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !item) return;
+  const lastSyncRef = useRef<{time: number; at: number; rate: number; dur: number}>({
+    time: 0,
+    at: 0,
+    rate: 1,
+    dur: 0,
+  });
+  const onPrevRef = useRef(onPrev);
+  const onNextRef = useRef(onNext);
+  onPrevRef.current = onPrev;
+  onNextRef.current = onNext;
 
-    const artwork: MediaImage[] = item.poster
+  const itemId = item?.id ?? null;
+  const itemTitle = item?.title ?? '';
+  const itemArtist = item?.codecHint || item?.format || '';
+  const itemPoster = item?.poster ?? '';
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !itemId) return;
+
+    const artwork: MediaImage[] = itemPoster
       ? [
           {
-            src: new URL(item.poster, window.location.origin).href,
+            src: new URL(itemPoster, window.location.origin).href,
             sizes: '1280x720',
             type: 'image/jpeg',
           },
@@ -47,8 +64,8 @@ export function useMediaSession({
 
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
-        title: item.title,
-        artist: item.codecHint || item.format,
+        title: itemTitle,
+        artist: itemArtist,
         album: '净影',
         artwork,
       });
@@ -84,8 +101,8 @@ export function useMediaSession({
         v.currentTime = details.seekTime;
       }
     });
-    safeAction('previoustrack', onPrev);
-    safeAction('nexttrack', onNext);
+    safeAction('previoustrack', () => onPrevRef.current());
+    safeAction('nexttrack', () => onNextRef.current());
 
     return () => {
       safeAction('play', null);
@@ -96,7 +113,7 @@ export function useMediaSession({
       safeAction('previoustrack', null);
       safeAction('nexttrack', null);
     };
-  }, [item, videoRef, onPrev, onNext]);
+  }, [itemId, itemTitle, itemArtist, itemPoster, videoRef]);
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
@@ -113,6 +130,16 @@ export function useMediaSession({
     ) {
       return;
     }
+
+    const now = performance.now();
+    const last = lastSyncRef.current;
+    const jumped = Math.abs(currentTime - last.time) > 1.8;
+    const configChanged = last.rate !== playbackRate || Math.abs(last.dur - duration) > 0.5;
+    const intervalElapsed = now - last.at > 2500;
+
+    if (!jumped && !configChanged && !intervalElapsed) return;
+
+    lastSyncRef.current = {time: currentTime, at: now, rate: playbackRate, dur: duration};
     try {
       navigator.mediaSession.setPositionState({
         duration,

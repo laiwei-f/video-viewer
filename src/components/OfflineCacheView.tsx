@@ -24,7 +24,9 @@ export const OfflineCacheView: React.FC<OfflineCacheViewProps> = ({
   onClearAll,
 }) => {
   const cachedItems = items.filter((item) => cachedIds.has(item.id));
-  const availableToCache = items.filter((item) => !cachedIds.has(item.id) && !isStreamOnlyFormat(item.format));
+  const availableToCache = items.filter(
+    (item) => !cachedIds.has(item.id) && !isStreamOnlyFormat(item.format) && !item.localPath && !item.needsRebind
+  );
   const cachedBytes = cachedItems.reduce((sum, item) => sum + (item.sizeBytes || 0), 0);
   const quotaPct =
     storageUsage.quota > 0 ? Math.min(100, (storageUsage.usage / storageUsage.quota) * 100) : 0;

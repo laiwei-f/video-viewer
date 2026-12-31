@@ -2,6 +2,7 @@ import React, {useRef} from 'react';
 import {Check, Minus, Plus, RotateCcw, Subtitles, Trash2, Upload, X} from 'lucide-react';
 import type {SubtitleStyle, SubtitleTrack} from '../types/media';
 import {formatTime} from '../utils/format';
+import {isTauriEnv, openNativeSubtitleDialog, readLocalSubtitleFromPath} from '../utils/tauriBridge';
 
 interface SubtitlePanelProps {
   open: boolean;
@@ -14,6 +15,7 @@ interface SubtitlePanelProps {
   onSelectTrack: (id: string | null) => void;
   onSelectSecondaryTrack: (id: string | null) => void;
   onUploadFile: (file: File) => void;
+  onUploadLocalPath?: (path: string) => void;
   onRemoveTrack: (id: string) => void;
   onChangeStyle: (patch: Partial<SubtitleStyle>) => void;
   onSeekToCue: (seconds: number) => void;
@@ -30,6 +32,7 @@ export const SubtitlePanel: React.FC<SubtitlePanelProps> = ({
   onSelectTrack,
   onSelectSecondaryTrack,
   onUploadFile,
+  onUploadLocalPath,
   onRemoveTrack,
   onChangeStyle,
   onSeekToCue,
@@ -47,6 +50,25 @@ export const SubtitlePanel: React.FC<SubtitlePanelProps> = ({
       onUploadFile(file);
     }
     e.target.value = '';
+  };
+
+  const handleOpenSubtitlePicker = async () => {
+    if (isTauriEnv()) {
+      try {
+        const subPath = await openNativeSubtitleDialog();
+        if (subPath) {
+          if (onUploadLocalPath) {
+            onUploadLocalPath(subPath);
+          } else {
+            await readLocalSubtitleFromPath(subPath);
+          }
+        }
+      } catch {
+        // ignore cancel
+      }
+      return;
+    }
+    inputRef.current?.click();
   };
 
   return (
@@ -88,7 +110,7 @@ export const SubtitlePanel: React.FC<SubtitlePanelProps> = ({
             />
             <button
               type="button"
-              onClick={() => inputRef.current?.click()}
+              onClick={handleOpenSubtitlePicker}
               className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-white/18 bg-white/[0.03] px-4 py-3.5 text-sm font-medium text-[#E5E7EB] hover:border-[#E5A93C]/60 hover:bg-[#E5A93C]/[0.06] hover:text-white transition-colors cursor-pointer"
             >
               <Upload className="w-4 h-4 text-[#E5A93C]" aria-hidden="true" />

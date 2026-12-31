@@ -200,6 +200,18 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
                           <span className="font-mono-num">{formatBytes(item.sizeBytes)}</span>
                         </>
                       ) : null}
+                      {resumeSec >= 2 && (item.duration ? resumeSec < item.duration - 2 : true) && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono-num text-[#E5A93C]">看到 {formatTime(resumeSec)}</span>
+                        </>
+                      )}
+                      {item.localPath && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>本地引用</span>
+                        </>
+                      )}
                       {isCached && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -210,7 +222,7 @@ export const MediaLibrary: React.FC<MediaLibraryProps> = ({
                   </div>
 
                   <div className="flex items-center gap-0.5 shrink-0">
-                    {canCache && (
+                    {canCache && !item.localPath && !item.needsRebind && (
                       <button
                         type="button"
                         onClick={() => onCacheToggle(item)}

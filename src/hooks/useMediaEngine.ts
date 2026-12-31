@@ -17,7 +17,8 @@ export function useMediaEngine(
   videoRef: React.RefObject<HTMLVideoElement | null>,
   item: VideoItem | null,
   resolvedSrc: string | null,
-  resumeTime?: number
+  resumeTime?: number,
+  onResumed?: (seconds: number) => void
 ): UseMediaEngineResult {
   const [engineName, setEngineName] = useState('原生解码');
   const [error, setError] = useState<string | null>(null);
@@ -27,7 +28,14 @@ export function useMediaEngine(
   const hlsRef = useRef<HlsType | null>(null);
   const dashRef = useRef<DashJsType.MediaPlayerClass | null>(null);
   const mpegtsRef = useRef<MpegtsType.Player | null>(null);
+  const resumeRef = useRef<number | undefined>(resumeTime);
+  const onResumedRef = useRef(onResumed);
+  const hasAppliedResumeRef = useRef<string | null>(null);
 
+  resumeRef.current = resumeTime;
+  onResumedRef.current = onResumed;
+
+  const loadedSourceRef = useRef<string | null>(null);
   const cleanup = useCallback(() => {
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -54,9 +62,20 @@ export function useMediaEngine(
     }
   }, []);
 
+  const itemId = item?.id ?? null;
+  const itemFormat = item?.format ?? 'UNKNOWN';
+  const itemLocalPath = item?.localPath;
+
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !item || !resolvedSrc) return;
+    if (!video || !itemId || !resolvedSrc) return;
+
+    const sourceKey = `${itemId}|${resolvedSrc}`;
+    // Prevent tearing down and reloading the active hardware decoder if source didn't change
+    if (loadedSourceRef.current === sourceKey) {
+      return;
+    }
+    loadedSourceRef.current = sourceKey;
 
     let cancelled = false;
     cleanup();
@@ -64,32 +83,47 @@ export function useMediaEngine(
     setQualities([]);
     setActiveQuality(-1);
 
+    if (hasAppliedResumeRef.current !== sourceKey) {
+      hasAppliedResumeRef.current = null;
+    }
+
     const applyResume = () => {
-      if (resumeTime && resumeTime > 1 && Number.isFinite(resumeTime)) {
-        try {
-          if (video.duration && resumeTime < video.duration - 2) {
-            video.currentTime = resumeTime;
+      if (hasAppliedResumeRef.current === sourceKey) return;
+      const target = resumeRef.current;
+      if (!target || target < 1.5 || !Number.isFinite(target)) {
+        hasAppliedResumeRef.current = sourceKey;
+        return;
+      }
+      const dur = video.duration;
+      if (Number.isFinite(dur) && dur > 0) {
+        if (target < dur - 1.5) {
+          try {
+            video.currentTime = target;
+            hasAppliedResumeRef.current = sourceKey;
+            onResumedRef.current?.(target);
+          } catch {
+            // retry on canplay
           }
-        } catch {
-          // ignore
+        } else {
+          hasAppliedResumeRef.current = sourceKey;
         }
       }
     };
 
     const handleNativeError = () => {
       const code = video.error?.code;
-      if (item.format === 'MKV' || item.format === 'AVI') {
-        setError(`当前播放器内核无法直接解码该 ${item.format} 文件中的视频或音频编码（常见于 HEVC / AC3 / DTS）。建议转为 MP4 (H.264/AAC) 后观看。`);
+      if (itemFormat === 'MKV' || itemFormat === 'AVI') {
+        setError(`当前播放器内核无法直接解码该 ${itemFormat} 文件中的视频或音频编码（常见于 HEVC / AC3 / DTS）。建议转为 MP4 (H.264/AAC) 后观看。`);
       } else if (code === MediaError.MEDIA_ERR_NETWORK) {
-        setError('网络请求中断或地址受跨域限制，请检查网络或先缓存至本地。');
+        setError('网络请求中断或地址受跨域限制，请检查网络或确认本地文件未被移动。');
       } else if (code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED) {
-        setError(`不支持的媒体源或编码格式（${item.format}），请确认链接有效或尝试其他封装。`);
+        setError(`不支持的媒体源或文件位置失效（${itemFormat}），请确认文件未被移动或更换编码。`);
       } else {
         setError('视频解码出现异常，请重试或更换片源。');
       }
     };
 
-    if (item.format === 'HLS' && !resolvedSrc.startsWith('blob:')) {
+    if (itemFormat === 'HLS' && !resolvedSrc.startsWith('blob:') && !itemLocalPath) {
       import('hls.js')
         .then(({default: Hls}) => {
           if (cancelled) return;
@@ -97,7 +131,9 @@ export function useMediaEngine(
             setEngineName('hls.js');
             const hls = new Hls({
               enableWorker: true,
-              lowLatencyMode: true,
+              lowLatencyMode: false,
+              maxBufferLength: 30,
+              maxMaxBufferLength: 60,
               backBufferLength: 60,
             });
             hlsRef.current = hls;
@@ -113,7 +149,8 @@ export function useMediaEngine(
                 bitrate: lvl.bitrate,
               }));
               setQualities(levels);
-              applyResume();
+              video.addEventListener('loadedmetadata', applyResume, {once: true});
+              video.addEventListener('canplay', applyResume, {once: true});
             });
             hls.on(Hls.Events.ERROR, (_event, data) => {
               if (data.fatal) {
@@ -131,6 +168,7 @@ export function useMediaEngine(
             setEngineName('原生 HLS');
             video.src = resolvedSrc;
             video.addEventListener('loadedmetadata', applyResume, {once: true});
+            video.addEventListener('canplay', applyResume, {once: true});
             video.addEventListener('error', handleNativeError);
           } else {
             setError('当前环境不支持 HLS (.m3u8) 播放。');
@@ -141,12 +179,13 @@ export function useMediaEngine(
         });
       return () => {
         cancelled = true;
+        loadedSourceRef.current = null;
         video.removeEventListener('error', handleNativeError);
         cleanup();
       };
     }
 
-    if (item.format === 'DASH' && !resolvedSrc.startsWith('blob:')) {
+    if (itemFormat === 'DASH' && !resolvedSrc.startsWith('blob:') && !itemLocalPath) {
       import('dashjs')
         .then((dashjs) => {
           if (cancelled) return;
@@ -183,22 +222,23 @@ export function useMediaEngine(
         });
       return () => {
         cancelled = true;
+        loadedSourceRef.current = null;
         cleanup();
       };
     }
 
-    if (item.format === 'FLV' || item.format === 'TS') {
+    if (itemFormat === 'FLV' || itemFormat === 'TS') {
       import('mpegts.js')
         .then(({default: mpegts}) => {
           if (cancelled) return;
           if (!mpegts.getFeatureList().mseLivePlayback) {
-            setError(`当前环境不支持 ${item.format} 解复用播放。`);
+            setError(`当前环境不支持 ${itemFormat} 解复用播放。`);
             return;
           }
           try {
             setEngineName('mpegts.js');
             const player = mpegts.createPlayer({
-              type: item.format === 'FLV' ? 'flv' : 'mpegts',
+              type: itemFormat === 'FLV' ? 'flv' : 'mpegts',
               url: resolvedSrc,
               isLive: false,
               hasAudio: true,
@@ -208,35 +248,47 @@ export function useMediaEngine(
             player.attachMediaElement(video);
             player.load();
             player.on(mpegts.Events.ERROR, () => {
-              setError(`${item.format} 解复用失败，请检查文件编码是否为 H.264 / AAC。`);
+              setError(`${itemFormat} 解复用失败，请检查文件编码是否为 H.264 / AAC。`);
             });
             video.addEventListener('loadedmetadata', applyResume, {once: true});
+            video.addEventListener('canplay', applyResume, {once: true});
           } catch {
-            setError(`无法初始化 ${item.format} 解码器。`);
+            setError(`无法初始化 ${itemFormat} 解码器。`);
           }
         })
         .catch(() => {
-          if (!cancelled) setError(`${item.format} 解码引擎加载失败。`);
+          if (!cancelled) setError(`${itemFormat} 解码引擎加载失败。`);
         });
       return () => {
         cancelled = true;
+        loadedSourceRef.current = null;
         cleanup();
       };
     }
 
-    // Native HTML5 playback (MP4, WebM, MOV, M4V, OGG, MKV fallback, cached Blob)
-    setEngineName(resolvedSrc.startsWith('blob:') ? '本地/缓存直读' : '原生硬件解码');
+    // Native HTML5 playback (direct disk asset URL, MP4, WebM, MOV, M4V, OGG, MKV fallback, cached Blob)
+    setEngineName(
+      itemLocalPath
+        ? '本地路径直读'
+        : resolvedSrc.startsWith('blob:')
+          ? '本地直读'
+          : '原生硬件解码'
+    );
     video.src = resolvedSrc;
     video.load();
-    video.addEventListener('loadedmetadata', applyResume, {once: true});
+    video.addEventListener('loadedmetadata', applyResume);
+    video.addEventListener('canplay', applyResume);
     video.addEventListener('error', handleNativeError);
 
     return () => {
       cancelled = true;
+      loadedSourceRef.current = null;
+      video.removeEventListener('loadedmetadata', applyResume);
+      video.removeEventListener('canplay', applyResume);
       video.removeEventListener('error', handleNativeError);
       cleanup();
     };
-  }, [videoRef, item, resolvedSrc, resumeTime, cleanup]);
+  }, [videoRef, itemId, itemFormat, itemLocalPath, resolvedSrc, cleanup]);
 
   const setQuality = useCallback((index: number) => {
     setActiveQuality(index);

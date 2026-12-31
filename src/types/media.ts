@@ -30,6 +30,7 @@ export interface SubtitleTrack {
   format: 'VTT' | 'SRT' | 'ASS';
   cues: SubtitleCue[];
   url?: string;
+  localPath?: string;
   rawText?: string;
 }
 
@@ -52,6 +53,15 @@ export interface VideoItem {
   title: string;
   subtitle?: string;
   src: string;
+  /** Real filesystem path in Tauri desktop app (zero-copy reference) */
+  localPath?: string;
+  /** Stable signature key used to persist & restore playback progress */
+  progressKey?: string;
+  /** Browser-only: true if this item came from a previous session and needs re-selection/permission to play */
+  needsRebind?: boolean;
+  /** True if Chromium FileSystemFileHandle is saved in IndexedDB (zero-copy) */
+  hasFileHandle?: boolean;
+  fileName?: string;
   poster?: string;
   format: VideoFormat;
   sourceKind: MediaSourceKind;
@@ -90,6 +100,7 @@ export interface PlaybackPreferences {
   autoPlayNext: boolean;
   loopMode: 'none' | 'one' | 'all';
   subtitleStyle: SubtitleStyle;
+  playlistOpen: boolean;
 }
 
 export interface CacheProgress {
@@ -99,6 +110,12 @@ export interface CacheProgress {
   percent: number;
   status: 'downloading' | 'saving' | 'error';
   error?: string;
+}
+
+export interface SavedProgressEntry {
+  position: number;
+  duration?: number;
+  updatedAt: number;
 }
 
 export type AppSection = 'cinema' | 'library' | 'offline' | 'formats';

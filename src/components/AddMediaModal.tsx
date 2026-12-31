@@ -1,13 +1,26 @@
 import React, {useRef, useState} from 'react';
 import {FileVideo, Link2, Subtitles, Upload, X} from 'lucide-react';
 import type {SubtitleTrack} from '../types/media';
+import {pickLocalFilesWithHandles, supportsFileSystemAccess} from '../utils/fileHandleStore';
 import {detectVideoFormat, getDisplayTitleFromName} from '../utils/format';
 import {readSubtitleFile} from '../utils/subtitleParser';
+import {
+  isTauriEnv,
+  openNativeSubtitleDialog,
+  openNativeVideoDialog,
+  readLocalSubtitleFromPath,
+} from '../utils/tauriBridge';
 
 interface AddMediaModalProps {
   open: boolean;
   onClose: () => void;
-  onAddLocalFiles: (files: File[], autoCacheOffline: boolean, subtitle?: SubtitleTrack) => void;
+  onAddLocalFiles: (
+    files: File[],
+    autoCacheOffline: boolean,
+    subtitle?: SubtitleTrack,
+    handles?: Array<FileSystemFileHandle | undefined>
+  ) => void;
+  onAddLocalPaths: (paths: string[], subtitle?: SubtitleTrack) => void;
   onAddStreamUrl: (url: string, title: string, subtitle?: SubtitleTrack) => void;
 }
 
@@ -15,17 +28,19 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   open,
   onClose,
   onAddLocalFiles,
+  onAddLocalPaths,
   onAddStreamUrl,
 }) => {
   const [tab, setTab] = useState<'local' | 'url'>('local');
   const [streamUrl, setStreamUrl] = useState('');
   const [streamTitle, setStreamTitle] = useState('');
-  const [autoCache, setAutoCache] = useState(true);
+  const [autoCache, setAutoCache] = useState(false); // Zero-copy by default!
   const [attachedSub, setAttachedSub] = useState<SubtitleTrack | undefined>();
   const [formError, setFormError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const subInputRef = useRef<HTMLInputElement>(null);
+  const isTauri = isTauriEnv();
 
   if (!open) return null;
 
@@ -37,6 +52,45 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
     onClose();
   };
 
+  const handleOpenLocalPicker = async () => {
+    // 1. Inside Windows EXE (Tauri v2): native OS dialog returns real disk paths (zero-copy)
+    if (isTauri) {
+      try {
+        const paths = await openNativeVideoDialog();
+        if (paths && paths.length > 0) {
+          onAddLocalPaths(paths, attachedSub);
+          resetAndClose();
+        }
+      } catch {
+        setFormError('无法打开系统文件选择对话框。');
+      }
+      return;
+    }
+
+    // 2. Desktop Chromium: File System Access API stores lightweight FileHandle (zero-copy)
+    if (supportsFileSystemAccess()) {
+      try {
+        const entries = await pickLocalFilesWithHandles();
+        if (entries.length > 0) {
+          onAddLocalFiles(
+            entries.map((e) => e.file),
+            autoCache,
+            attachedSub,
+            entries.map((e) => e.handle)
+          );
+          resetAndClose();
+        }
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        // Fallback to standard file input below if blocked (e.g. iframe policy)
+      }
+    }
+
+    // 3. Fallback standard file input
+    fileInputRef.current?.click();
+  };
+
   const handleVideoFiles = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (files.length > 0) {
@@ -44,6 +98,22 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
       resetAndClose();
     }
     e.target.value = '';
+  };
+
+  const handleSubtitleButtonClick = async () => {
+    if (isTauri) {
+      try {
+        const subPath = await openNativeSubtitleDialog();
+        if (!subPath) return;
+        const track = await readLocalSubtitleFromPath(subPath);
+        setAttachedSub(track);
+        setFormError(null);
+      } catch {
+        setFormError('字幕文件解析失败，请确认格式为 SRT / VTT / ASS。');
+      }
+      return;
+    }
+    subInputRef.current?.click();
   };
 
   const handleSubtitleAttach = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -107,7 +177,6 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
           </button>
         </div>
 
-        {/* Interactive segmented control */}
         <div className="mt-5 grid grid-cols-2 gap-1 rounded-xl bg-[#0A0B0D] p-1 border border-white/6">
           <button
             type="button"
@@ -157,27 +226,29 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
             />
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={handleOpenLocalPicker}
               className="flex w-full flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-white/18 bg-white/[0.025] px-6 py-10 text-center hover:border-[#E5A93C]/60 hover:bg-[#E5A93C]/[0.05] transition-colors cursor-pointer"
             >
               <Upload className="w-6 h-6 text-[#E5A93C]" aria-hidden="true" />
-              <div className="text-sm font-medium text-[#F1F2F4]">点击选择视频文件（支持多选）</div>
+              <div className="text-sm font-medium text-[#F1F2F4]">点击选择视频文件（也可直接拖入窗口）</div>
               <div className="text-xs text-[#6B7280]">
-                MP4 · WebM · MOV · MKV · FLV · TS · OGV
+                仅记录地址与播放进度，不复制视频文件
               </div>
             </button>
 
-            <label className="flex items-start gap-3 rounded-xl bg-white/[0.02] px-4 py-3 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoCache}
-                onChange={(e) => setAutoCache(e.target.checked)}
-                className="mt-0.5 h-4 w-4 accent-[#E5A93C] cursor-pointer"
-              />
-              <span className="text-xs leading-relaxed text-[#D1D5DB]">
-                同时写入离线缓存（刷新页面或断网后仍可直接播放，仅保存在本机浏览器存储中）
-              </span>
-            </label>
+            {!isTauri && (
+              <label className="flex items-start gap-3 rounded-xl bg-white/[0.02] px-4 py-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoCache}
+                  onChange={(e) => setAutoCache(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-[#E5A93C] cursor-pointer"
+                />
+                <span className="text-xs leading-relaxed text-[#9CA3AF]">
+                  同时复制一份到浏览器离线缓存（默认关闭以节省空间；不勾选时仅记录引用与进度）
+                </span>
+              </label>
+            )}
           </div>
         ) : (
           <form onSubmit={handleUrlSubmit} className="mt-5 space-y-4">
@@ -226,11 +297,10 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
           </form>
         )}
 
-        {/* Optional subtitle attach */}
         <div className="mt-4 flex items-center justify-between gap-3 border-t border-white/8 pt-4">
           <button
             type="button"
-            onClick={() => subInputRef.current?.click()}
+            onClick={handleSubtitleButtonClick}
             className="inline-flex items-center gap-2 text-xs text-[#D1D5DB] hover:text-white transition-colors cursor-pointer"
           >
             <Subtitles className="w-4 h-4 text-[#9CA3AF]" aria-hidden="true" />
@@ -247,9 +317,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
           )}
         </div>
 
-        {formError && (
-          <p className="mt-3 text-xs text-rose-400">{formError}</p>
-        )}
+        {formError && <p className="mt-3 text-xs text-rose-400">{formError}</p>}
       </div>
     </div>
   );

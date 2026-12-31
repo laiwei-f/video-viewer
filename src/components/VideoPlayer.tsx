@@ -4,10 +4,12 @@ import {
   Cast,
   Check,
   Download,
+  FolderOpen,
   Headphones,
   Loader2,
   Maximize,
   Minimize,
+  PanelRightOpen,
   Pause,
   PictureInPicture2,
   Play,
@@ -81,6 +83,10 @@ interface VideoPlayerProps {
   onDropFiles: (files: File[]) => void;
   onRetry: () => void;
   onOpenAddModal: () => void;
+  onRequestRebind?: (item: VideoItem) => void;
+  playlistOpen?: boolean;
+  onTogglePlaylist?: () => void;
+  savedResumeTime?: number;
 }
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
@@ -125,6 +131,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onDropFiles,
   onRetry,
   onOpenAddModal,
+  onRequestRebind,
+  playlistOpen = true,
+  onTogglePlaylist,
+  savedResumeTime = 0,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
@@ -337,6 +347,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     setIsDraggingStage(false);
     const files = Array.from(e.dataTransfer.files || []);
     if (files.length) onDropFiles(files);
@@ -351,8 +362,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           ? 'object-fill aspect-[4/3] max-h-full max-w-full'
           : 'object-contain w-full h-full';
 
-  const canCacheCurrent = item && !isStreamOnlyFormat(item.format);
-  const showControls = controlsVisible || !isPlaying || openMenu !== 'none' || audioOnlyMode;
+  const canCacheCurrent = item && !isStreamOnlyFormat(item.format) && !item.localPath && !item.needsRebind;
+  const showControls = controlsVisible || !isPlaying || openMenu !== 'none' || audioOnlyMode || Boolean(item?.needsRebind);
 
   return (
     <div
@@ -379,9 +390,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       <video
         ref={videoRef}
         playsInline
-        preload="metadata"
+        preload="auto"
         poster={item?.poster}
-        className={`block bg-black transition-opacity duration-300 ${videoFitClass} ${
+        className={`block bg-black transition-opacity duration-200 ${videoFitClass} ${
           audioOnlyMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
         }`}
         onClick={() => {
@@ -436,7 +447,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {!item && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#0D0F13] px-6 text-center">
           <p className="text-base font-medium text-[#F1F2F4]">尚未选择视频</p>
-          <p className="mt-1.5 text-sm text-[#9CA3AF]">从下方媒体库点击播放，或拖入本地视频文件</p>
+          <p className="mt-1.5 text-sm text-[#9CA3AF]">从右侧播放列表选择，或直接将视频文件拖入窗口</p>
           <button
             type="button"
             onClick={onOpenAddModal}
@@ -447,10 +458,31 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Buffering indicator */}
+      {/* Rebind Overlay for browser-only local references across reloads */}
+      {item && item.needsRebind && (
+        <div className="absolute inset-0 z-25 flex flex-col items-center justify-center bg-[#0A0B0D]/92 px-6 text-center">
+          <FolderOpen className="w-8 h-8 text-[#E5A93C]" aria-hidden="true" />
+          <p className="mt-3 max-w-md text-sm font-medium text-[#F1F2F4]">{item.title}</p>
+          <p className="mt-1.5 max-w-md text-xs leading-relaxed text-[#9CA3AF]">
+            仅记录了原文件引用（未复制视频文件）
+            {savedResumeTime >= 2 ? `，已保存进度 ${formatTime(savedResumeTime)}` : ''}。
+            请重新授权读取或直接把原视频拖入窗口继续播放。
+          </p>
+          <button
+            type="button"
+            onClick={() => onRequestRebind?.(item)}
+            className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#E5A93C] px-4 py-2 text-xs font-semibold text-[#0A0B0D] hover:bg-[#F0B951] transition-colors cursor-pointer"
+          >
+            <FolderOpen className="w-4 h-4" />
+            <span>{item.hasFileHandle ? '恢复访问并续播' : '选择原文件续播'}</span>
+          </button>
+        </div>
+      )}
+
+      {/* Buffering indicator (no backdrop-blur over video layer to preserve GPU overlay) */}
       {item && isBuffering && !error && !audioOnlyMode && (
         <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-black/55 backdrop-blur-sm text-[#F1F2F4]">
+          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-black/70 text-[#F1F2F4]">
             <Loader2 className="w-6 h-6 animate-spin" />
           </div>
         </div>
@@ -459,7 +491,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {/* Double-click / arrow seek feedback */}
       {seekFeedback && !audioOnlyMode && (
         <div
-          className={`pointer-events-none absolute top-1/2 z-20 -translate-y-1/2 rounded-xl bg-black/65 px-4 py-2 text-sm font-medium text-[#F1F2F4] backdrop-blur-sm ${
+          className={`pointer-events-none absolute top-1/2 z-20 -translate-y-1/2 rounded-xl bg-black/75 px-4 py-2 text-sm font-medium text-[#F1F2F4] ${
             seekFeedback.side === 'left' ? 'left-8' : 'right-8'
           }`}
         >
@@ -499,18 +531,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Custom Subtitle Overlay */}
+      {/* Custom Subtitle Overlay (compositor-friendly transform, no backdrop-blur readback over video) */}
       {!audioOnlyMode && (primaryCues.length > 0 || secondaryCues.length > 0) && (
         <div
-          className="pointer-events-none absolute inset-x-0 z-20 flex flex-col items-center px-4 text-center transition-[bottom] duration-200"
+          className="pointer-events-none absolute inset-x-0 z-20 flex flex-col items-center px-4 text-center transition-transform duration-150 will-change-transform"
           style={{
-            bottom: showControls
-              ? `max(${subtitleStyle.bottomOffset + 58}px, 18%)`
-              : `${subtitleStyle.bottomOffset}px`,
+            bottom: `${subtitleStyle.bottomOffset}px`,
+            transform: showControls ? 'translateY(-56px)' : 'translateY(0)',
           }}
         >
           <div
-            className="max-w-[85%] rounded-lg px-3.5 py-1.5 backdrop-blur-[2px]"
+            className="max-w-[85%] rounded-lg px-3.5 py-1.5"
             style={{
               backgroundColor: `rgba(8, 9, 12, ${subtitleStyle.bgOpacity})`,
             }}
@@ -616,12 +647,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             >
               <Headphones className="w-4 h-4" />
             </button>
+
+            {onTogglePlaylist && !playlistOpen && (
+              <button
+                type="button"
+                onClick={onTogglePlaylist}
+                aria-label="展开播放列表"
+                title="展开播放列表"
+                className="hidden lg:flex h-9 items-center gap-1.5 rounded-lg bg-black/35 px-2.5 text-xs font-medium text-[#F1F2F4] hover:bg-black/60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <PanelRightOpen className="w-4 h-4" />
+                <span>列表</span>
+              </button>
+            )}
           </div>
         </div>
       )}
 
       {/* Center Play Affordance when paused */}
-      {item && !isPlaying && !error && !isBuffering && !audioOnlyMode && (
+      {item && !item.needsRebind && !isPlaying && !error && !isBuffering && !audioOnlyMode && (
         <button
           type="button"
           onClick={onTogglePlay}
