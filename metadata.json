@@ -1,0 +1,6 @@
+{
+  "name": "净影",
+  "description": "简洁无广告的多格式视频播放器，支持倍速播放、外挂字幕、电视投屏、离线缓存与后台播放。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
