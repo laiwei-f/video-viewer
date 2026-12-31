@@ -195,6 +195,14 @@ export function useMediaEngine(
             dashRef.current = player;
             player.updateSettings({
               streaming: {
+                abr: {
+                  initialBitrate: {
+                    video: 8000,
+                  },
+                  autoSwitchBitrate: {
+                    video: true,
+                  },
+                },
                 buffer: {
                   fastSwitchEnabled: true,
                   bufferTimeAtTopQuality: 20,
@@ -208,14 +216,15 @@ export function useMediaEngine(
               applyResume();
               try {
                 const list = player.getRepresentationsByType('video') || [];
-                setQualities(
-                  list.map((rep, idx) => ({
+                const mapped = list
+                  .map((rep, idx) => ({
                     index: idx,
                     label: rep.height ? `${rep.height}p` : `${Math.round((rep.bandwidth || 0) / 1000)} kbps`,
                     height: rep.height,
                     bitrate: rep.bandwidth,
                   }))
-                );
+                  .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+                setQualities(mapped);
               } catch {
                 // ignore
               }

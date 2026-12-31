@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import {AddMediaModal} from './components/AddMediaModal';
 import {CastModal} from './components/CastModal';
+import {DownloadsPopover} from './components/DownloadsPopover';
 import {ExtractAudioModal, type ExtractAudioRange} from './components/ExtractAudioModal';
 import {FormatSupportView} from './components/FormatSupportView';
 import {MarkersView} from './components/MarkersView';
@@ -44,6 +45,7 @@ import type {
   AppSection,
   AspectRatioMode,
   CacheProgress,
+  DownloadTask,
   MediaFolder,
   PlaybackPreferences,
   SavedProgressEntry,
@@ -89,11 +91,14 @@ import {
   getLocalFileSize,
   isLocalDirectory,
   isTauriEnv,
+  listenBilibiliDownloadProgress,
   listenTauriDragDrop,
   normalizePathKey,
+  openLocalFolder,
   pickDirectoryDialog,
   readLocalSubtitleFromPath,
   scanLocalFolder,
+  startBilibiliDownload,
 } from './utils/tauriBridge';
 import {queueVideoCoverExtraction} from './utils/thumbnailExtractor';
 
@@ -251,6 +256,8 @@ export default function App() {
   const [subtitlePanelOpen, setSubtitlePanelOpen] = useState(false);
   const [castModalOpen, setCastModalOpen] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [downloadsOpen, setDownloadsOpen] = useState(false);
+  const [downloadTasks, setDownloadTasks] = useState<DownloadTask[]>([]);
   const [extractModalOpen, setExtractModalOpen] = useState(false);
   const [extractTargetItem, setExtractTargetItem] = useState<VideoItem | null>(null);
   const [extractInitialRange, setExtractInitialRange] = useState<ExtractAudioRange | null>(null);
@@ -1880,21 +1887,27 @@ export default function App() {
   // Add streaming URL (also supports local proxied Bilibili streams)
   const handleAddStreamUrl = useCallback(
     (url: string, title: string, subtitle?: SubtitleTrack, poster?: string, duration?: number) => {
-      const isBiliProxy = url.includes('://127.0.0.1:') && url.includes('/stream/');
-      const format = isBiliProxy ? 'MP4' : detectVideoFormat(url);
+      const isBiliDash = url.includes('://127.0.0.1:') && url.includes('/mpd/');
+      const isBiliMp4 = url.includes('://127.0.0.1:') && url.includes('/stream/');
+      const isBiliProxy = isBiliDash || isBiliMp4;
+      const format = isBiliDash ? 'DASH' : isBiliMp4 ? 'MP4' : detectVideoFormat(url);
       const key = `url:${url.trim()}`;
       const saved = progressMap[key];
       const item: VideoItem = {
         id: key,
         progressKey: key,
         title,
-        subtitle: isBiliProxy ? 'B站直连播放 · 临时流' : `网络串流 · ${format}`,
+        subtitle: isBiliDash
+          ? 'B站直连播放 · DASH 高清'
+          : isBiliMp4
+            ? 'B站直连播放 · 临时流'
+            : `网络串流 · ${format}`,
         src: url,
         poster,
         format: format === 'UNKNOWN' ? 'MP4' : format,
         sourceKind: 'stream',
         duration: duration ?? saved?.duration,
-        codecHint: isBiliProxy ? 'B站 · MP4' : format,
+        codecHint: isBiliDash ? 'B站 · DASH' : isBiliMp4 ? 'B站 · MP4' : format,
         subtitles: subtitle ? [subtitle] : [],
         addedAt: Date.now(),
       };
@@ -2079,6 +2092,187 @@ export default function App() {
     }));
   }, []);
 
+  // Quietly register a finished desktop download into the library without interrupting current playback
+  const registerDownloadedVideoQuietly = useCallback(
+    async (filePath: string, subtitle?: SubtitleTrack) => {
+      const baseName = getBaseNameFromPath(filePath);
+      if (/\.(m4a|mp3|flac|wav|ogg|aac)$/i.test(baseName)) return;
+      const format = detectVideoFormat(baseName);
+      const sigKey = normalizePathKey(filePath);
+      const sizeBytes = await getLocalFileSize(filePath);
+      const savedPos = progressMapRef.current[sigKey];
+      const item: VideoItem = {
+        id: sigKey,
+        progressKey: sigKey,
+        title: getDisplayTitleFromName(baseName),
+        subtitle: `本地路径 · ${format}`,
+        src: '',
+        localPath: filePath,
+        fileName: baseName,
+        format: format === 'UNKNOWN' ? 'MP4' : format,
+        sourceKind: 'local',
+        sizeBytes,
+        duration: savedPos?.duration,
+        codecHint: format,
+        subtitles: subtitle ? [subtitle] : [],
+        addedAt: Date.now(),
+        needsRebind: false,
+      };
+      setLibrary((prev) => {
+        const exists = prev.find((i) => i.id === sigKey);
+        if (exists) {
+          return prev.map((i) =>
+            i.id === sigKey
+              ? {
+                  ...i,
+                  ...item,
+                  poster: i.poster,
+                  duration: i.duration || item.duration,
+                  subtitles: subtitle
+                    ? [subtitle, ...i.subtitles.filter((s) => s.id !== subtitle.id)]
+                    : i.subtitles,
+                }
+              : i
+          );
+        }
+        return [item, ...prev];
+      });
+      convertLocalPathToUrl(filePath)
+        .then((url) => scheduleCoverExtraction(sigKey, url))
+        .catch(() => {});
+    },
+    [scheduleCoverExtraction]
+  );
+
+  // Always-mounted global listener so Bilibili downloads keep reporting even after closing the modal!
+  const downloadTasksRef = useRef<DownloadTask[]>(downloadTasks);
+  downloadTasksRef.current = downloadTasks;
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    let unlisten: (() => void) | undefined;
+    listenBilibiliDownloadProgress((prog) => {
+      const prevTask = downloadTasksRef.current.find((t) => t.taskId === prog.taskId);
+      setDownloadTasks((prev) =>
+        prev.map((task) =>
+          task.taskId === prog.taskId
+            ? {
+                ...task,
+                status: prog.status,
+                percent: prog.status === 'done' ? 100 : prog.percent,
+                speed: prog.speed,
+                eta: prog.eta,
+                filePath: prog.filePath ?? task.filePath,
+                message: prog.message ?? task.message,
+              }
+            : task
+        )
+      );
+      if (prog.status === 'done') {
+        if (prog.filePath && !prevTask?.isAudioOnly) {
+          registerDownloadedVideoQuietly(prog.filePath, prevTask?.subtitle);
+          showToast(`下载完成：${prevTask?.title || '视频'}（已加入媒体库）`);
+        } else {
+          showToast(`下载完成：${prevTask?.title || '文件'}`);
+        }
+      } else if (prog.status === 'error') {
+        showToast(prog.message || '下载失败，请在右上角「下载」查看详情');
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [registerDownloadedVideoQuietly, showToast]);
+
+  const handleStartBiliDownload = useCallback(
+    async (params: {
+      inputUrl: string;
+      title: string;
+      coverUrl?: string;
+      formatId?: string;
+      qualityLabel?: string;
+      isAudioOnly?: boolean;
+      outputDir?: string;
+      customYtDlp?: string;
+      customFfmpeg?: string;
+      subtitle?: SubtitleTrack;
+    }): Promise<string> => {
+      const taskId = `bili-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newTask: DownloadTask = {
+        taskId,
+        inputUrl: params.inputUrl,
+        title: params.title,
+        coverUrl: params.coverUrl,
+        qualityLabel: params.qualityLabel,
+        outputDir: params.outputDir,
+        isAudioOnly: params.isAudioOnly,
+        status: 'starting',
+        percent: 0,
+        message: '正在准备下载…',
+        createdAt: Date.now(),
+        subtitle: params.subtitle,
+      };
+      setDownloadTasks((prev) => [newTask, ...prev]);
+      try {
+        await startBilibiliDownload({
+          taskId,
+          input: params.inputUrl,
+          formatId: params.formatId,
+          outputDir: params.outputDir,
+          customYtDlp: params.customYtDlp,
+          customFfmpeg: params.customFfmpeg,
+        });
+        return taskId;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setDownloadTasks((prev) =>
+          prev.map((t) => (t.taskId === taskId ? {...t, status: 'error', message: msg} : t))
+        );
+        throw err;
+      }
+    },
+    []
+  );
+
+  const handlePlayDownloadedTask = useCallback(
+    async (task: DownloadTask) => {
+      if (!task.filePath) return;
+      setDownloadsOpen(false);
+      await handleAddLocalPaths([task.filePath], task.subtitle);
+    },
+    [handleAddLocalPaths]
+  );
+
+  const handleOpenDownloadFolder = useCallback(
+    (task: DownloadTask) => {
+      const dir =
+        task.outputDir ||
+        (task.filePath ? task.filePath.replace(/[/\\][^/\\]+$/, '') : '');
+      if (!dir) return;
+      openLocalFolder(dir).catch(() => showToast('无法打开下载目录'));
+    },
+    [showToast]
+  );
+
+  const handleRemoveDownloadTask = useCallback((taskId: string) => {
+    setDownloadTasks((prev) => prev.filter((t) => t.taskId !== taskId));
+  }, []);
+
+  const handleClearFinishedDownloads = useCallback(() => {
+    setDownloadTasks((prev) =>
+      prev.filter((t) => t.status === 'starting' || t.status === 'downloading' || t.status === 'merging')
+    );
+  }, []);
+
+  const activeDownloadCount = useMemo(
+    () =>
+      downloadTasks.filter(
+        (t) => t.status === 'starting' || t.status === 'downloading' || t.status === 'merging'
+      ).length,
+    [downloadTasks]
+  );
+
   const handleSelectPlaylistVideo = useCallback(
     (item: VideoItem) => selectVideo(item, true),
     [selectVideo]
@@ -2146,6 +2340,31 @@ export default function App() {
 
             <button
               type="button"
+              data-downloads-trigger="true"
+              onClick={() => setDownloadsOpen((prev) => !prev)}
+              aria-label="下载任务"
+              title="查看下载进度"
+              className={`relative inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                downloadsOpen || activeDownloadCount > 0
+                  ? 'border-[#E5A93C]/50 bg-[#E5A93C]/10 text-[#E5A93C]'
+                  : 'border-white/10 bg-white/[0.03] text-[#D1D5DB] hover:bg-white/8 hover:text-white'
+              }`}
+            >
+              {activeDownloadCount > 0 ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E5A93C]" aria-hidden="true" />
+              ) : (
+                <Download className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+              )}
+              <span className="hidden sm:inline">下载</span>
+              {activeDownloadCount > 0 && (
+                <span className="font-mono-num text-[11px] font-semibold">
+                  {activeDownloadCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setAddModalOpen(true)}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#E5A93C] px-3.5 text-xs font-semibold text-[#0A0B0D] hover:bg-[#F0B951] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
@@ -2155,6 +2374,16 @@ export default function App() {
           </div>
         </div>
       </header>
+
+      <DownloadsPopover
+        open={downloadsOpen}
+        tasks={downloadTasks}
+        onClose={() => setDownloadsOpen(false)}
+        onPlayTask={handlePlayDownloadedTask}
+        onOpenFolder={handleOpenDownloadFolder}
+        onRemoveTask={handleRemoveDownloadTask}
+        onClearFinished={handleClearFinishedDownloads}
+      />
 
       {/* Main Content */}
       <main className="mx-auto w-full max-w-[1480px] flex-1 px-4 pt-5 pb-24 sm:px-6 lg:px-8 md:pb-12">
@@ -2688,6 +2917,9 @@ export default function App() {
         onAddLocalPaths={handleAddLocalPaths}
         onAddStreamUrl={handleAddStreamUrl}
         onAddFolder={handleAddFolder}
+        downloadTasks={downloadTasks}
+        onStartBiliDownload={handleStartBiliDownload}
+        onOpenDownloads={() => setDownloadsOpen(true)}
         onNotify={showToast}
       />
 

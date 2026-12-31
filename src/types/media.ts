@@ -143,4 +143,22 @@ export interface SavedProgressEntry {
   updatedAt: number;
 }
 
+export interface DownloadTask {
+  taskId: string;
+  inputUrl: string;
+  title: string;
+  coverUrl?: string;
+  qualityLabel?: string;
+  outputDir?: string;
+  isAudioOnly?: boolean;
+  status: 'starting' | 'downloading' | 'merging' | 'done' | 'error';
+  percent: number;
+  speed?: string;
+  eta?: string;
+  filePath?: string;
+  message?: string;
+  createdAt: number;
+  subtitle?: SubtitleTrack;
+}
+
 export type AppSection = 'cinema' | 'library' | 'records' | 'offline' | 'formats';

@@ -1010,16 +1010,17 @@ async fn fetch_bilibili_muxed_mp4(
 
     let play_url = if is_bvid {
         format!(
-            "https://api.bilibili.com/x/player/playurl?bvid={vid}&cid={cid}&qn=80&fnval=1&platform=html5&high_quality=1"
+            "https://api.bilibili.com/x/player/playurl?bvid={vid}&cid={cid}&qn=80&fnval=1&platform=html5&high_quality=1&try_look=1"
         )
     } else {
         format!(
-            "https://api.bilibili.com/x/player/playurl?avid={vid}&cid={cid}&qn=80&fnval=1&platform=html5&high_quality=1"
+            "https://api.bilibili.com/x/player/playurl?avid={vid}&cid={cid}&qn=80&fnval=1&platform=html5&high_quality=1&try_look=1"
         )
     };
     let play_resp = http
         .get(&play_url)
         .header("Referer", BILI_REFERER)
+        .header("Origin", "https://www.bilibili.com")
         .header("User-Agent", BILI_USER_AGENT)
         .send()
         .await
@@ -1058,6 +1059,208 @@ fn xml_escape_attr(input: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Pure-Rust RFC 1321 MD5 hex digest (used strictly for Bilibili WBI `w_rid` query signing).
+fn md5_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+        5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
+        let mut a = a0;
+        let mut b = b0;
+        let mut c = c0;
+        let mut d = d0;
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = String::with_capacity(32);
+    for word in [a0, b0, c0, d0] {
+        for byte in word.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+fn wbi_mixin_key(img_key: &str, sub_key: &str) -> String {
+    const TAB: [usize; 64] = [
+        46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42,
+        19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51,
+        30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+    ];
+    let raw: Vec<char> = img_key.chars().chain(sub_key.chars()).collect();
+    TAB.iter()
+        .filter_map(|&idx| raw.get(idx).copied())
+        .take(32)
+        .collect()
+}
+
+fn extract_wbi_stem(url: &str) -> Option<String> {
+    let fname = url.rsplit('/').next()?;
+    let stem = fname.split('.').next()?;
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
+}
+
+fn sign_wbi_query(mut params: Vec<(&'static str, String)>, mixin_key: &str) -> String {
+    let wts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    params.push(("wts", wts.to_string()));
+    params.sort_by(|a, b| a.0.cmp(b.0));
+
+    let query = params
+        .iter()
+        .map(|(k, v)| {
+            let clean: String = v
+                .chars()
+                .filter(|c| !matches!(c, '!' | '\'' | '(' | ')' | '*'))
+                .collect();
+            format!("{k}={clean}")
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+
+    let w_rid = md5_hex(format!("{query}{mixin_key}").as_bytes());
+    format!("{query}&w_rid={w_rid}")
+}
+
+async fn fetch_bili_guest_cookies(http: &reqwest::Client) -> Option<String> {
+    let resp = http
+        .get("https://api.bilibili.com/x/frontend/finger/spi")
+        .header("Referer", BILI_REFERER)
+        .header("User-Agent", BILI_USER_AGENT)
+        .send()
+        .await
+        .ok()?;
+    let text = resp.text().await.ok()?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    let data = json.get("data")?;
+    let b3 = data.get("b_3").and_then(|v| v.as_str()).unwrap_or("");
+    let b4 = data.get("b_4").and_then(|v| v.as_str()).unwrap_or("");
+    if b3.is_empty() && b4.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !b3.is_empty() {
+        parts.push(format!("buvid3={b3}"));
+    }
+    if !b4.is_empty() {
+        parts.push(format!("buvid4={b4}"));
+    }
+    Some(parts.join("; "))
+}
+
+async fn fetch_bili_wbi_mixin(http: &reqwest::Client, cookie: Option<&str>) -> Option<String> {
+    let mut req = http
+        .get("https://api.bilibili.com/x/web-interface/nav")
+        .header("Referer", BILI_REFERER)
+        .header("Origin", "https://www.bilibili.com")
+        .header("User-Agent", BILI_USER_AGENT);
+    if let Some(c) = cookie {
+        req = req.header("Cookie", c);
+    }
+    let resp = req.send().await.ok()?;
+    let text = resp.text().await.ok()?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    let wbi = json.get("data")?.get("wbi_img")?;
+    let img = extract_wbi_stem(wbi.get("img_url")?.as_str()?)?;
+    let sub = extract_wbi_stem(wbi.get("sub_url")?.as_str()?)?;
+    Some(wbi_mixin_key(&img, &sub))
+}
+
+fn dash_max_height(json: &Value) -> u64 {
+    json.get("data")
+        .and_then(|d| d.get("dash"))
+        .and_then(|dash| dash.get("video"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("height").and_then(|h| h.as_u64()))
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+async fn request_bili_playurl(
+    http: &reqwest::Client,
+    url: &str,
+    referer: &str,
+    cookie: Option<&str>,
+) -> Option<Value> {
+    let mut req = http
+        .get(url)
+        .header("Referer", referer)
+        .header("Origin", "https://www.bilibili.com")
+        .header("User-Agent", BILI_USER_AGENT);
+    if let Some(c) = cookie {
+        req = req.header("Cookie", c);
+    }
+    let resp = req.send().await.ok()?;
+    let text = resp.text().await.ok()?;
+    let json: Value = serde_json::from_str(&text).ok()?;
+    if json.get("code").and_then(|c| c.as_i64()) != Some(0) {
+        return None;
+    }
+    if dash_max_height(&json) == 0 {
+        return None;
+    }
+    Some(json)
+}
+
 async fn fetch_bilibili_dash_mpd(
     state: &BilibiliState,
     port: u16,
@@ -1068,19 +1271,28 @@ async fn fetch_bilibili_dash_mpd(
     let (is_bvid, vid) = extract_bvid_or_aid(id, url)?;
     let part = extract_part_number(id, url);
 
+    let guest_cookie = fetch_bili_guest_cookies(&state.http).await;
+    let page_ref = if is_bvid {
+        format!("https://www.bilibili.com/video/{vid}/")
+    } else {
+        format!("https://www.bilibili.com/video/av{vid}/")
+    };
+
     let view_url = if is_bvid {
         format!("https://api.bilibili.com/x/web-interface/view?bvid={vid}")
     } else {
         format!("https://api.bilibili.com/x/web-interface/view?aid={vid}")
     };
-    let view_resp = state
+    let mut view_req = state
         .http
         .get(&view_url)
-        .header("Referer", BILI_REFERER)
-        .header("User-Agent", BILI_USER_AGENT)
-        .send()
-        .await
-        .ok()?;
+        .header("Referer", &page_ref)
+        .header("Origin", "https://www.bilibili.com")
+        .header("User-Agent", BILI_USER_AGENT);
+    if let Some(ref c) = guest_cookie {
+        view_req = view_req.header("Cookie", c);
+    }
+    let view_resp = view_req.send().await.ok()?;
     let view_text = view_resp.text().await.ok()?;
     let view_json: Value = serde_json::from_str(&view_text).ok()?;
     let data = view_json.get("data")?;
@@ -1093,25 +1305,49 @@ async fn fetch_bilibili_dash_mpd(
         .or_else(|| data.get("cid"))
         .and_then(|v| v.as_u64())?;
 
-    let play_url = if is_bvid {
-        format!(
-            "https://api.bilibili.com/x/player/playurl?bvid={vid}&cid={cid}&qn=120&fnval=16&fourk=1"
-        )
-    } else {
-        format!(
-            "https://api.bilibili.com/x/player/playurl?avid={vid}&cid={cid}&qn=120&fnval=16&fourk=1"
-        )
-    };
-    let play_resp = state
-        .http
-        .get(&play_url)
-        .header("Referer", BILI_REFERER)
-        .header("User-Agent", BILI_USER_AGENT)
-        .send()
-        .await
-        .ok()?;
-    let play_text = play_resp.text().await.ok()?;
-    let play_json: Value = serde_json::from_str(&play_text).ok()?;
+    // 1) Try WBI-signed playurl with try_look=1 + fnval=4048 (unlocks 720P/1080P for unauthenticated requests)
+    let mut best_json: Option<Value> = None;
+    if let Some(mixin) = fetch_bili_wbi_mixin(&state.http, guest_cookie.as_deref()).await {
+        let mut params = vec![
+            (if is_bvid { "bvid" } else { "avid" }, vid.clone()),
+            ("cid", cid.to_string()),
+            ("fnval", "4048".to_string()),
+            ("fnver", "0".to_string()),
+            ("fourk", "1".to_string()),
+            ("qn", "80".to_string()),
+            ("try_look", "1".to_string()),
+        ];
+        let signed = sign_wbi_query(std::mem::take(&mut params), &mixin);
+        let wbi_url = format!("https://api.bilibili.com/x/player/wbi/playurl?{signed}");
+        if let Some(j) =
+            request_bili_playurl(&state.http, &wbi_url, &page_ref, guest_cookie.as_deref()).await
+        {
+            best_json = Some(j);
+        }
+    }
+
+    // 2) Fallback / compare with legacy playurl + try_look=1 if WBI failed or returned < 720P
+    if best_json.as_ref().map(dash_max_height).unwrap_or(0) < 720 {
+        let legacy_url = if is_bvid {
+            format!(
+                "https://api.bilibili.com/x/player/playurl?bvid={vid}&cid={cid}&qn=80&fnval=4048&fnver=0&fourk=1&try_look=1"
+            )
+        } else {
+            format!(
+                "https://api.bilibili.com/x/player/playurl?avid={vid}&cid={cid}&qn=80&fnval=4048&fnver=0&fourk=1&try_look=1"
+            )
+        };
+        if let Some(j) =
+            request_bili_playurl(&state.http, &legacy_url, &page_ref, guest_cookie.as_deref()).await
+        {
+            let best_h = best_json.as_ref().map(dash_max_height).unwrap_or(0);
+            if dash_max_height(&j) > best_h {
+                best_json = Some(j);
+            }
+        }
+    }
+
+    let play_json = best_json?;
     let p_data = play_json.get("data")?;
     let dash = p_data.get("dash")?;
 
@@ -1174,7 +1410,7 @@ async fn fetch_bilibili_dash_mpd(
         Some((rid, mime, codecs, bw, w, h, init_range, index_range, stream_url.to_string(), is_h264))
     };
 
-    // Prefer H.264 (codecid=7) for universal WebView2 hardware decode; pick best bitrate per height
+    // Sort by height DESC, prefer H.264 within the SAME height (never drop 720P/1080P HEVC/AV1!), then bitrate DESC
     let mut all_videos: Vec<_> = raw_videos
         .iter()
         .filter_map(|v| parse_rep(v, "video/mp4"))
@@ -1182,11 +1418,11 @@ async fn fetch_bilibili_dash_mpd(
     if all_videos.is_empty() {
         return None;
     }
-    let has_h264 = all_videos.iter().any(|v| v.9);
-    if has_h264 {
-        all_videos.retain(|v| v.9);
-    }
-    all_videos.sort_by(|a, b| b.5.cmp(&a.5).then_with(|| b.3.cmp(&a.3)));
+    all_videos.sort_by(|a, b| {
+        b.5.cmp(&a.5)
+            .then_with(|| b.9.cmp(&a.9))
+            .then_with(|| b.3.cmp(&a.3))
+    });
 
     let mut chosen_videos: Vec<DashRep> = Vec::new();
     let mut seen_heights: Vec<u64> = Vec::new();
@@ -1208,7 +1444,7 @@ async fn fetch_bilibili_dash_mpd(
             proxy_url: proxy_u,
             is_h264,
         });
-        if chosen_videos.len() >= 4 {
+        if chosen_videos.len() >= 6 {
             break;
         }
     }
@@ -1223,7 +1459,12 @@ async fn fetch_bilibili_dash_mpd(
     if all_audios.is_empty() {
         return None;
     }
-    all_audios.sort_by(|a, b| b.3.cmp(&a.3));
+    // Prefer standard AAC (mp4a) highest bitrate for universal WebView2 decoding
+    all_audios.sort_by(|a, b| {
+        let a_aac = a.2.starts_with("mp4a");
+        let b_aac = b.2.starts_with("mp4a");
+        b_aac.cmp(&a_aac).then_with(|| b.3.cmp(&a.3))
+    });
     let (a_rid, a_mime, a_codecs, a_bw, _, _, a_init, a_idx, a_raw_u, _) = all_audios.remove(0);
     let a_proxy_u = register_proxy_target(state, port, a_raw_u, &a_mime);
 

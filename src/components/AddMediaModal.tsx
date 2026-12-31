@@ -14,18 +14,16 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type {SubtitleTrack} from '../types/media';
+import type {DownloadTask, SubtitleTrack} from '../types/media';
 import {pickLocalFilesWithHandles, supportsFileSystemAccess} from '../utils/fileHandleStore';
 import {detectVideoFormat, formatBytes, formatTime, getDisplayTitleFromName} from '../utils/format';
 import {readSubtitleFile} from '../utils/subtitleParser';
 import {
-  type BilibiliDownloadProgress,
   type BilibiliVideoInfo,
   downloadYtDlpToAppDir,
   type ExternalToolStatus,
   getBilibiliToolStatus,
   isTauriEnv,
-  listenBilibiliDownloadProgress,
   listenYtDlpDownloadProgress,
   openLocalFolder,
   openNativeSubtitleDialog,
@@ -34,7 +32,6 @@ import {
   pickDirectoryDialog,
   pickExecutableDialog,
   readLocalSubtitleFromPath,
-  startBilibiliDownload,
   type ToolDownloadProgress,
 } from '../utils/tauriBridge';
 
@@ -77,6 +74,20 @@ interface AddMediaModalProps {
   onAddLocalPaths: (paths: string[], subtitle?: SubtitleTrack) => void;
   onAddStreamUrl: (url: string, title: string, subtitle?: SubtitleTrack, poster?: string, duration?: number) => void;
   onAddFolder?: () => void;
+  downloadTasks?: DownloadTask[];
+  onStartBiliDownload?: (params: {
+    inputUrl: string;
+    title: string;
+    coverUrl?: string;
+    formatId?: string;
+    qualityLabel?: string;
+    isAudioOnly?: boolean;
+    outputDir?: string;
+    customYtDlp?: string;
+    customFfmpeg?: string;
+    subtitle?: SubtitleTrack;
+  }) => Promise<string>;
+  onOpenDownloads?: () => void;
   onNotify?: (msg: string) => void;
 }
 
@@ -87,6 +98,9 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   onAddLocalPaths,
   onAddStreamUrl,
   onAddFolder,
+  downloadTasks = [],
+  onStartBiliDownload,
+  onOpenDownloads,
   onNotify,
 }) => {
   const [tab, setTab] = useState<'local' | 'url' | 'bilibili'>('local');
@@ -106,8 +120,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   const [parsingBili, setParsingBili] = useState(false);
   const [biliInfo, setBiliInfo] = useState<BilibiliVideoInfo | null>(null);
   const [selectedFormatId, setSelectedFormatId] = useState('');
-  const [dlProgress, setDlProgress] = useState<BilibiliDownloadProgress | null>(null);
-  const activeTaskIdRef = useRef<string | null>(null);
+  const [lastTaskId, setLastTaskId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const subInputRef = useRef<HTMLInputElement>(null);
@@ -133,32 +146,6 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, tab, isTauri]);
-
-  useEffect(() => {
-    if (!open || !isTauri) return;
-    let unlisten: (() => void) | undefined;
-    listenBilibiliDownloadProgress((prog) => {
-      if (activeTaskIdRef.current && prog.taskId !== activeTaskIdRef.current) return;
-      setDlProgress(prog);
-      if (prog.status === 'done') {
-        activeTaskIdRef.current = null;
-        if (prog.filePath) {
-          onAddLocalPaths([prog.filePath], attachedSub);
-          onNotify?.('B 站视频已下载并加入播放列表');
-        } else {
-          onNotify?.('B 站视频下载完成');
-        }
-      } else if (prog.status === 'error') {
-        activeTaskIdRef.current = null;
-        setFormError(prog.message || '下载失败');
-      }
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
-  }, [open, isTauri, attachedSub, onAddLocalPaths, onNotify]);
 
   useEffect(() => {
     if (!open || !isTauri) return;
@@ -350,7 +337,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
     }
     setFormError(null);
     setBiliInfo(null);
-    setDlProgress(null);
+    setLastTaskId(null);
     setParsingBili(true);
     try {
       const info = await parseBilibiliVideo(
@@ -384,34 +371,34 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   };
 
   const handleDownloadBili = async () => {
-    if (!biliInfo) return;
+    if (!biliInfo || !onStartBiliDownload) return;
     setFormError(null);
-    const taskId = `bili-${Date.now()}`;
-    activeTaskIdRef.current = taskId;
-    setDlProgress({
-      taskId,
-      status: 'starting',
-      percent: 0,
-      message: '正在准备下载…',
-    });
+    const chosenFmt = biliInfo.formats.find((f) => f.formatId === selectedFormatId) || biliInfo.formats[0];
     try {
-      await startBilibiliDownload({
-        taskId,
-        input: biliInfo.inputUrl,
+      const taskId = await onStartBiliDownload({
+        inputUrl: biliInfo.inputUrl,
+        title: biliInfo.title,
+        coverUrl: biliInfo.coverUrl,
         formatId: selectedFormatId || undefined,
+        qualityLabel: chosenFmt?.label,
+        isAudioOnly: chosenFmt?.formatId.startsWith('audio:'),
         outputDir: biliPrefs.downloadDir || toolStatus?.defaultDownloadDir,
         customYtDlp: biliPrefs.customYtDlp,
         customFfmpeg: biliPrefs.customFfmpeg,
+        subtitle: attachedSub,
       });
+      setLastTaskId(taskId);
     } catch (err) {
-      activeTaskIdRef.current = null;
-      setDlProgress(null);
       setFormError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const detectedFormat = streamUrl.trim() ? detectVideoFormat(streamUrl.trim()) : null;
   const activeDownloadDir = biliPrefs.downloadDir || toolStatus?.defaultDownloadDir || '';
+  const dlProgress =
+    (lastTaskId ? downloadTasks.find((t) => t.taskId === lastTaskId) : undefined) ||
+    (biliInfo ? downloadTasks.find((t) => t.inputUrl === biliInfo.inputUrl) : undefined) ||
+    null;
   const isDownloading =
     dlProgress !== null &&
     (dlProgress.status === 'starting' ||
@@ -899,6 +886,21 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
                             style={{width: `${Math.max(2, Math.min(100, dlProgress.percent))}%`}}
                           />
                         </div>
+                        {isDownloading && onOpenDownloads && (
+                          <div className="flex items-center justify-between pt-0.5 text-[11px] text-[#8C93A0]">
+                            <span>关闭本窗口后仍会在后台继续下载</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                resetAndClose();
+                                onOpenDownloads();
+                              }}
+                              className="text-[#E5A93C] hover:underline cursor-pointer"
+                            >
+                              查看下载区
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
 

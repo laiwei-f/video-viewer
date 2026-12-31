@@ -976,7 +976,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   onClick={() => setOpenMenu(openMenu === 'quality' ? 'none' : 'quality')}
                   className="font-mono-num h-9 rounded-lg px-2 text-xs font-medium text-[#E5E7EB] hover:bg-white/10 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  {activeQuality === -1 ? '自动' : qualities[activeQuality]?.label || '自动'}
+                  {activeQuality === -1
+                    ? '自动'
+                    : qualities.find((q) => q.index === activeQuality)?.label || '自动'}
                 </button>
                 {openMenu === 'quality' && (
                   <div className="absolute right-0 bottom-12 w-32 rounded-xl bg-[#14171D]/95 border border-white/10 p-1.5 shadow-2xl">
