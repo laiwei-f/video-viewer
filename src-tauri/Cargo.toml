@@ -1,7 +1,7 @@
 [package]
 name = "purereel"
 version = "1.0.0"
-description = "净影 — 简洁无广告的多格式桌面视频播放器"
+description = "映月 — 简洁无广告的多格式桌面视频播放器"
 edition = "2021"
 
 [build-dependencies]
@@ -10,6 +10,10 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["net", "io-util", "sync", "rt-multi-thread", "macros"] }
 
 [profile.release]
 panic = "abort"

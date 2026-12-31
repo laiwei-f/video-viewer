@@ -29,8 +29,10 @@ import type {
   SubtitleStyle,
   SubtitleTrack,
   VideoItem,
+  VideoMarker,
 } from '../types/media';
 import {formatTime, isStreamOnlyFormat} from '../utils/format';
+import {getMarkerColor, hasCustomMarkerNote} from '../utils/markerColors';
 import {findActiveCues} from '../utils/subtitleParser';
 
 const SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
@@ -87,6 +89,11 @@ interface VideoPlayerProps {
   playlistOpen?: boolean;
   onTogglePlaylist?: () => void;
   savedResumeTime?: number;
+  markers?: VideoMarker[];
+  pendingRangeStart?: number | null;
+  activeLoopRange?: {start: number; end: number} | null;
+  onAddPointMarker?: () => void;
+  onClearLoopRange?: () => void;
 }
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
@@ -135,9 +142,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   playlistOpen = true,
   onTogglePlaylist,
   savedResumeTime = 0,
+  markers = [],
+  pendingRangeStart = null,
+  activeLoopRange = null,
+  onAddPointMarker,
+  onClearLoopRange,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
+  const isHoveringControlsRef = useRef(false);
   const hideTimerRef = useRef<number | null>(null);
 
   const [controlsVisible, setControlsVisible] = useState(true);
@@ -163,19 +176,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const revealControls = useCallback(() => {
     setControlsVisible(true);
     if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
-    if (isPlaying && openMenu === 'none' && !audioOnlyMode) {
+    if (openMenu === 'none' && !audioOnlyMode && !isHoveringControlsRef.current) {
       hideTimerRef.current = window.setTimeout(() => {
-        setControlsVisible(false);
-      }, 2800);
+        if (!isHoveringControlsRef.current) {
+          setControlsVisible(false);
+        }
+      }, 5000);
     }
-  }, [isPlaying, openMenu, audioOnlyMode]);
+  }, [openMenu, audioOnlyMode]);
 
   useEffect(() => {
     revealControls();
     return () => {
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
     };
-  }, [isPlaying, openMenu, audioOnlyMode, revealControls]);
+  }, [openMenu, audioOnlyMode, isPlaying, revealControls]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -271,6 +286,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           onChangeRate(Math.min(3, Number((playbackRate + 0.25).toFixed(2))));
           revealControls();
           break;
+        case 'b':
+          if (onAddPointMarker) {
+            onAddPointMarker();
+            revealControls();
+          }
+          break;
         default:
           break;
       }
@@ -288,6 +309,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     togglePiP,
     onChangeRate,
     playbackRate,
+    onAddPointMarker,
     revealControls,
     showSeekFeedback,
   ]);
@@ -330,6 +352,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setHoverTime(ratio * duration);
   };
 
+  const hoveredMarker = useMemo(() => {
+    if (hoverTime === null || !duration || markers.length === 0) return null;
+    const tol = Math.max(0.6, duration * 0.018);
+    return (
+      markers.find((m) =>
+        m.type === 'range' && m.endTime !== undefined
+          ? hoverTime >= m.startTime - tol * 0.5 && hoverTime <= m.endTime + tol * 0.5
+          : Math.abs(hoverTime - m.startTime) <= tol
+      ) || null
+    );
+  }, [hoverTime, duration, markers]);
+
   const handleDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
     if (!containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
@@ -363,16 +397,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           : 'object-contain w-full h-full';
 
   const canCacheCurrent = item && !isStreamOnlyFormat(item.format) && !item.localPath && !item.needsRebind;
-  const showControls = controlsVisible || !isPlaying || openMenu !== 'none' || audioOnlyMode || Boolean(item?.needsRebind);
+  const showControls = controlsVisible || openMenu !== 'none' || audioOnlyMode || Boolean(item?.needsRebind);
 
   return (
     <div
       ref={containerRef}
-      className={`relative w-full select-none overflow-hidden bg-black ${
+      className={`cinema-stage relative w-full select-none overflow-hidden bg-black ${
         isFullscreen ? 'h-screen w-screen rounded-none' : 'aspect-video rounded-2xl border border-white/8'
-      }`}
+      } ${!showControls ? 'cursor-none' : ''}`}
       onMouseMove={revealControls}
       onMouseLeave={() => {
+        isHoveringControlsRef.current = false;
         if (isPlaying && openMenu === 'none' && !audioOnlyMode) {
           setControlsVisible(false);
         }
@@ -599,6 +634,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   <span className="text-[#E5A93C]">已离线缓存</span>
                 </>
               )}
+              {activeLoopRange && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={onClearLoopRange}
+                    className="pointer-events-auto font-mono-num text-[#E5A93C] hover:underline cursor-pointer"
+                  >
+                    循环 {formatTime(activeLoopRange.start)}–{formatTime(activeLoopRange.end)}（取消）
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
@@ -670,7 +717,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           type="button"
           onClick={onTogglePlay}
           aria-label="播放"
-          className="absolute left-1/2 top-1/2 z-20 flex h-16 w-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-[#F1F2F4] backdrop-blur-sm border border-white/15 hover:bg-[#E5A93C] hover:text-[#0A0B0D] hover:border-transparent transition-all duration-150 cursor-pointer"
+          className={`absolute left-1/2 top-1/2 z-20 flex h-16 w-16 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-[#F1F2F4] backdrop-blur-sm border border-white/15 hover:bg-[#E5A93C] hover:text-[#0A0B0D] hover:border-transparent transition-all duration-200 cursor-pointer ${
+            showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
         >
           <Play className="w-7 h-7 fill-current ml-0.5" />
         </button>
@@ -678,6 +727,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       {/* Bottom Scrim & Control Bar */}
       <div
+        onMouseEnter={() => {
+          isHoveringControlsRef.current = true;
+          if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+          setControlsVisible(true);
+        }}
+        onMouseLeave={() => {
+          isHoveringControlsRef.current = false;
+          revealControls();
+        }}
         className={`absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-3 pt-10 pb-3 transition-opacity duration-200 sm:px-5 sm:pb-4 ${
           showControls ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
@@ -698,22 +756,117 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         >
           {hoverTime !== null && (
             <div
-              className="font-mono-num pointer-events-none absolute -top-7 -translate-x-1/2 rounded-md bg-[#121418] border border-white/12 px-2 py-0.5 text-[11px] text-[#F1F2F4]"
-              style={{left: `${Math.max(4, Math.min(96, hoverPct))}%`}}
+              className="pointer-events-none absolute bottom-7 -translate-x-1/2 rounded-lg bg-[#121418] border border-white/15 px-2.5 py-1.5 text-[11px] text-[#F1F2F4] shadow-xl max-w-[260px]"
+              style={{left: `${Math.max(12, Math.min(88, hoverPct))}%`}}
             >
-              {formatTime(hoverTime)}
+              <div className="flex items-center gap-1.5 whitespace-nowrap">
+                {hoveredMarker && (
+                  <span
+                    className="inline-block h-2 w-2 rounded-full shrink-0"
+                    style={{backgroundColor: getMarkerColor(hoveredMarker)}}
+                  />
+                )}
+                <span className="font-mono-num text-[#F1F2F4]">
+                  {hoveredMarker && hoveredMarker.type === 'range' && hoveredMarker.endTime !== undefined
+                    ? `${formatTime(hoveredMarker.startTime)} – ${formatTime(hoveredMarker.endTime)}`
+                    : formatTime(hoverTime)}
+                </span>
+                {hoveredMarker && (
+                  <span className="text-[10px] text-[#9CA3AF]">
+                    {hoveredMarker.type === 'range' ? '时间段' : '时间点'}
+                  </span>
+                )}
+              </div>
+              {hoveredMarker && hasCustomMarkerNote(hoveredMarker) && (
+                <div className="mt-1 border-t border-white/10 pt-1 text-[11px] leading-snug text-[#D1D5DB] break-words">
+                  {hoveredMarker.label}
+                </div>
+              )}
             </div>
           )}
 
-          <div className="relative h-1 w-full rounded-full bg-white/20 transition-transform duration-150 group-hover:scale-y-150">
+          {/* Range marker track sitting distinctly above the playback bar */}
+          {duration > 0 &&
+            markers.some((m) => m.type === 'range' && m.endTime !== undefined && m.endTime > m.startTime) && (
+              <div className="pointer-events-none absolute inset-x-0 top-[2px] h-[5px]">
+                {markers
+                  .filter((m) => m.type === 'range' && m.endTime !== undefined && m.endTime > m.startTime)
+                  .map((m) => {
+                    const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
+                    const right = Math.max(left, Math.min(100, ((m.endTime as number) / duration) * 100));
+                    const color = getMarkerColor(m);
+                    const isHovered = hoveredMarker?.id === m.id;
+                    return (
+                      <div
+                        key={`band-${m.id}`}
+                        className="absolute inset-y-0 rounded-full transition-all duration-150"
+                        style={{
+                          left: `${left}%`,
+                          width: `${Math.max(0.8, right - left)}%`,
+                          backgroundColor: color,
+                          opacity: isHovered ? 1 : 0.85,
+                          boxShadow: isHovered ? `0 0 8px ${color}` : `0 0 3px ${color}80`,
+                        }}
+                      />
+                    );
+                  })}
+              </div>
+            )}
+
+          <div className="relative h-1 w-full rounded-full bg-white/22 transition-transform duration-150 group-hover:scale-y-150">
             <div
-              className="absolute inset-y-0 left-0 rounded-full bg-white/30"
+              className="absolute inset-y-0 left-0 rounded-full bg-white/32"
               style={{width: `${bufferedPct}%`}}
             />
+            {/* Range marker translucent fill + crisp start/end boundary ticks on track */}
+            {duration > 0 &&
+              markers
+                .filter((m) => m.type === 'range' && m.endTime !== undefined && m.endTime > m.startTime)
+                .map((m) => {
+                  const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
+                  const right = Math.max(left, Math.min(100, ((m.endTime as number) / duration) * 100));
+                  const color = getMarkerColor(m);
+                  return (
+                    <div
+                      key={m.id}
+                      className="absolute inset-y-0 border-x-[2px]"
+                      style={{
+                        left: `${left}%`,
+                        width: `${Math.max(0.8, right - left)}%`,
+                        backgroundColor: `${color}55`,
+                        borderColor: color,
+                      }}
+                    />
+                  );
+                })}
             <div
               className="absolute inset-y-0 left-0 rounded-full bg-[#E5A93C]"
               style={{width: `${progressPct}%`}}
             />
+            {/* Point marker pins */}
+            {duration > 0 &&
+              markers
+                .filter((m) => m.type === 'point')
+                .map((m) => {
+                  const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
+                  return (
+                    <div
+                      key={m.id}
+                      className="absolute -top-[5px] flex flex-col items-center -translate-x-1/2"
+                      style={{left: `${left}%`}}
+                    >
+                      <span className="h-[5px] w-[5px] rounded-full bg-[#FDE68A] shadow-sm" />
+                      <span className="h-[8px] w-[1.5px] bg-[#FDE68A]/90" />
+                    </div>
+                  );
+                })}
+            {/* Pending range start indicator */}
+            {duration > 0 && pendingRangeStart !== null && (
+              <div
+                className="absolute top-1/2 h-3.5 w-[2px] -translate-x-1/2 -translate-y-1/2 bg-[#38BDF8]"
+                style={{left: `${Math.max(0, Math.min(100, (pendingRangeStart / duration) * 100))}%`}}
+              />
+            )}
           </div>
           <div
             className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-[#F1F2F4] border-2 border-[#E5A93C] shadow-md transition-transform duration-150 scale-0 group-hover:scale-100"

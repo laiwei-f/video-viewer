@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod bilibili;
+
+use bilibili::BilibiliState;
 use std::fs;
 
 #[tauri::command]
@@ -26,10 +29,16 @@ fn read_local_subtitle_bytes(path: String) -> Result<Vec<u8>, String> {
 
 fn main() {
     tauri::Builder::default()
+        .manage(BilibiliState::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_local_file_size,
-            read_local_subtitle_bytes
+            read_local_subtitle_bytes,
+            bilibili::get_bilibili_tool_status,
+            bilibili::open_local_folder,
+            bilibili::parse_bilibili_video,
+            bilibili::start_bilibili_download,
+            bilibili::extract_audio
         ])
         .run(tauri::generate_context!())
         .expect("error while running PureReel desktop application");

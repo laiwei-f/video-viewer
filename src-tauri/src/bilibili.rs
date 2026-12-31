@@ -1,0 +1,1261 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, State};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+const BILI_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const BILI_REFERER: &str = "https://www.bilibili.com/";
+
+static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct ProxyTarget {
+    url: String,
+    fallback_mime: String,
+}
+
+#[derive(Default)]
+struct ProxyInner {
+    port: Option<u16>,
+    targets: HashMap<String, ProxyTarget>,
+}
+
+#[derive(Clone)]
+pub struct BilibiliState {
+    proxy: Arc<Mutex<ProxyInner>>,
+    http: reqwest::Client,
+}
+
+impl Default for BilibiliState {
+    fn default() -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(BILI_USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            proxy: Arc::new(Mutex::new(ProxyInner::default())),
+            http,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalToolStatus {
+    pub yt_dlp_path: Option<String>,
+    pub yt_dlp_version: Option<String>,
+    pub ffmpeg_path: Option<String>,
+    pub app_dir: String,
+    pub default_download_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BilibiliQualityOption {
+    pub format_id: String,
+    pub label: String,
+    pub ext: String,
+    pub height: Option<u32>,
+    pub has_audio: bool,
+    pub requires_ffmpeg: bool,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BilibiliVideoInfo {
+    pub input_url: String,
+    pub id: String,
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration: Option<f64>,
+    pub cover_url: Option<String>,
+    pub stream_url: Option<String>,
+    pub stream_label: Option<String>,
+    pub formats: Vec<BilibiliQualityOption>,
+    pub has_ffmpeg: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BilibiliDownloadProgress {
+    pub task_id: String,
+    pub status: String, // "starting" | "downloading" | "merging" | "done" | "error"
+    pub percent: f32,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+    pub file_path: Option<String>,
+    pub message: Option<String>,
+}
+
+fn new_token() -> String {
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.write_u128(nanos);
+    hasher.write_u64(TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed));
+    format!("{:016x}{:08x}", hasher.finish(), TOKEN_COUNTER.load(Ordering::Relaxed))
+}
+
+fn configure_hidden_command(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
+fn app_executable_dir() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn default_download_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(profile) = env::var("USERPROFILE") {
+            let candidate = PathBuf::from(profile).join("Downloads").join("PureReel");
+            return candidate;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join("Downloads").join("PureReel");
+        }
+    }
+    app_executable_dir().join("downloads")
+}
+
+fn candidate_tool_names(base: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec![format!("{base}.exe"), base.to_string()]
+    }
+    #[cfg(not(windows))]
+    {
+        vec![base.to_string()]
+    }
+}
+
+fn find_in_path(base: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    let names = candidate_tool_names(base);
+    for dir in env::split_paths(&path_var) {
+        for name in &names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn locate_tool(base: &str, custom: Option<&str>) -> Option<PathBuf> {
+    if let Some(c) = custom {
+        let trimmed = c.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    let exe_dir = app_executable_dir();
+    let names = candidate_tool_names(base);
+    for dir in [exe_dir.clone(), exe_dir.join("tools"), exe_dir.join("bin")] {
+        for name in &names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    find_in_path(base)
+}
+
+fn probe_yt_dlp_version(yt_dlp: &Path) -> Option<String> {
+    let mut cmd = Command::new(yt_dlp);
+    cmd.arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_hidden_command(&mut cmd);
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if ver.is_empty() {
+        None
+    } else {
+        Some(ver)
+    }
+}
+
+fn is_allowed_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    let allowed = [
+        "bilibili.com",
+        "bilivideo.com",
+        "bilivideo.cn",
+        "bilivideo.net",
+        "hdslb.com",
+        "akamaized.net",
+    ];
+    allowed
+        .iter()
+        .any(|suffix| h == *suffix || h.ends_with(&format!(".{suffix}")))
+}
+
+fn extract_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split('/').next()?.split('?').next()?.split('#').next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        return None;
+    } else {
+        authority.split(':').next()?
+    };
+    Some(host.to_ascii_lowercase())
+}
+
+fn is_allowed_media_url(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    matches!(extract_host(url), Some(host) if is_allowed_host(&host))
+}
+
+fn normalize_bilibili_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入 B 站视频链接或 BV / av 号".to_string());
+    }
+    if trimmed.starts_with('-') || trimmed.chars().any(|c| c.is_control()) {
+        return Err("输入格式不合法".to_string());
+    }
+
+    // Pure BV ID (e.g. BV1xx411c7mD)
+    if (trimmed.starts_with("BV") || trimmed.starts_with("bv"))
+        && trimmed.len() >= 10
+        && trimmed.len() <= 16
+        && trimmed.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Ok(format!("https://www.bilibili.com/video/{trimmed}"));
+    }
+
+    // Pure av ID (e.g. av170001)
+    if (trimmed.starts_with("av") || trimmed.starts_with("AV"))
+        && trimmed.len() >= 3
+        && trimmed[2..].chars().all(|c| c.is_ascii_digit())
+    {
+        return Ok(format!("https://www.bilibili.com/video/{trimmed}"));
+    }
+
+    // Extract URL if user pasted share text containing a bilibili / b23 link
+    let candidate = trimmed
+        .split_whitespace()
+        .find(|part| part.starts_with("https://") || part.starts_with("http://"))
+        .unwrap_or(trimmed);
+
+    if !(candidate.starts_with("https://") || candidate.starts_with("http://")) {
+        return Err("请粘贴有效的 B 站视频链接（bilibili.com / b23.tv）或 BV 号".to_string());
+    }
+
+    let host = extract_host(candidate).ok_or_else(|| "链接格式不正确".to_string())?;
+    let valid_host = host == "bilibili.com"
+        || host == "www.bilibili.com"
+        || host == "m.bilibili.com"
+        || host == "b23.tv";
+    if !valid_host {
+        return Err("目前仅支持 B 站公开视频链接（bilibili.com / b23.tv）".to_string());
+    }
+
+    Ok(candidate.to_string())
+}
+
+async fn ensure_proxy_port(state: &BilibiliState) -> Result<u16, String> {
+    if let Some(port) = state.proxy.lock().map_err(|_| "proxy lock error")?.port {
+        return Ok(port);
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("无法启动本地代理端口: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取本地端口失败: {e}"))?
+        .port();
+
+    {
+        let mut inner = state.proxy.lock().map_err(|_| "proxy lock error")?;
+        if let Some(existing) = inner.port {
+            return Ok(existing);
+        }
+        inner.port = Some(port);
+    }
+
+    let shared_proxy = state.proxy.clone();
+    let shared_http = state.http.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                continue;
+            };
+            let proxy = shared_proxy.clone();
+            let http = shared_http.clone();
+            tokio::spawn(async move {
+                let _ = handle_proxy_connection(stream, proxy, http).await;
+            });
+        }
+    });
+
+    Ok(port)
+}
+
+fn register_proxy_target(state: &BilibiliState, port: u16, url: String, fallback_mime: &str) -> String {
+    let token = new_token();
+    if let Ok(mut inner) = state.proxy.lock() {
+        // Keep map bounded to avoid unbounded growth over long sessions
+        if inner.targets.len() > 80 {
+            inner.targets.clear();
+        }
+        inner.targets.insert(
+            token.clone(),
+            ProxyTarget {
+                url,
+                fallback_mime: fallback_mime.to_string(),
+            },
+        );
+    }
+    format!("http://127.0.0.1:{port}/stream/{token}")
+}
+
+async fn write_simple_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), std::io::Error> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Range\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !body.is_empty() {
+        stream.write_all(body).await?;
+    }
+    stream.flush().await
+}
+
+async fn handle_proxy_connection(
+    stream: TcpStream,
+    proxy: Arc<Mutex<ProxyInner>>,
+    http: reqwest::Client,
+) -> Result<(), std::io::Error> {
+    let mut reader = TokioBufReader::new(stream);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).await? == 0 {
+        return Ok(());
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+
+    let mut range_header: Option<String> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("range") {
+                range_header = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    let mut stream = reader.into_inner();
+
+    if method == "OPTIONS" {
+        let header = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range\r\nConnection: close\r\n\r\n";
+        stream.write_all(header.as_bytes()).await?;
+        return Ok(());
+    }
+
+    let token = path
+        .strip_prefix("/stream/")
+        .and_then(|s| s.split('?').next())
+        .unwrap_or("");
+    let target = proxy
+        .lock()
+        .ok()
+        .and_then(|inner| inner.targets.get(token).cloned());
+
+    let Some(target) = target else {
+        write_simple_response(&mut stream, "404 Not Found", "text/plain", b"not found").await?;
+        return Ok(());
+    };
+
+    if !is_allowed_media_url(&target.url) {
+        write_simple_response(&mut stream, "403 Forbidden", "text/plain", b"forbidden").await?;
+        return Ok(());
+    }
+
+    let mut req = http
+        .get(&target.url)
+        .header("Referer", BILI_REFERER)
+        .header("Origin", "https://www.bilibili.com")
+        .header("User-Agent", BILI_USER_AGENT);
+    if let Some(ref range) = range_header {
+        req = req.header("Range", range);
+    }
+
+    let mut resp = match req.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            write_simple_response(&mut stream, "502 Bad Gateway", "text/plain", b"upstream error")
+                .await?;
+            return Ok(());
+        }
+    };
+
+    let status_code = resp.status();
+    let status_text = format!(
+        "{} {}",
+        status_code.as_u16(),
+        status_code.canonical_reason().unwrap_or("OK")
+    );
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or(&target.fallback_mime)
+        .to_string();
+    let content_length = resp
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let content_range = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+
+    let mut head = format!(
+        "HTTP/1.1 {status_text}\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nConnection: close\r\n"
+    );
+    if let Some(len) = content_length {
+        head.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    if let Some(cr) = content_range {
+        head.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    stream.write_all(head.as_bytes()).await?;
+    if method == "HEAD" {
+        stream.flush().await?;
+        return Ok(());
+    }
+
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if stream.write_all(&chunk).await.is_err() {
+            break;
+        }
+    }
+    let _ = stream.flush().await;
+    Ok(())
+}
+
+fn parse_progress_line(line: &str) -> Option<(f32, Option<String>, Option<String>)> {
+    if !line.contains("[download]") {
+        return None;
+    }
+    let pct_idx = line.find('%')?;
+    let before = line[..pct_idx].trim_end();
+    let num_str = before.split_whitespace().last()?;
+    let pct: f32 = num_str.parse().ok()?;
+
+    let speed = line.find(" at ").and_then(|i| {
+        let rest = &line[i + 4..];
+        rest.split_whitespace().next().map(|s| s.to_string())
+    });
+    let eta = line.find(" ETA ").and_then(|i| {
+        let rest = &line[i + 5..];
+        rest.split_whitespace().next().map(|s| s.to_string())
+    });
+    Some((pct.clamp(0.0, 100.0), speed, eta))
+}
+
+#[tauri::command]
+pub fn get_bilibili_tool_status(
+    custom_yt_dlp: Option<String>,
+    custom_ffmpeg: Option<String>,
+) -> ExternalToolStatus {
+    let yt = locate_tool("yt-dlp", custom_yt_dlp.as_deref());
+    let ff = locate_tool("ffmpeg", custom_ffmpeg.as_deref());
+    let yt_ver = yt.as_deref().and_then(probe_yt_dlp_version);
+
+    ExternalToolStatus {
+        yt_dlp_path: yt.map(|p| p.to_string_lossy().to_string()),
+        yt_dlp_version: yt_ver,
+        ffmpeg_path: ff.map(|p| p.to_string_lossy().to_string()),
+        app_dir: app_executable_dir().to_string_lossy().to_string(),
+        default_download_dir: default_download_dir().to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+pub fn open_local_folder(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        fs::create_dir_all(&target).map_err(|e| format!("无法创建目录: {e}"))?;
+    }
+    if !target.is_dir() {
+        return Err("目标不是有效文件夹".to_string());
+    }
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("explorer");
+        c.arg(&target);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(&target);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(&target);
+        c
+    };
+
+    configure_hidden_command(&mut cmd);
+    cmd.spawn().map_err(|e| format!("无法打开文件夹: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn parse_bilibili_video(
+    state: State<'_, BilibiliState>,
+    input: String,
+    custom_yt_dlp: Option<String>,
+    custom_ffmpeg: Option<String>,
+) -> Result<BilibiliVideoInfo, String> {
+    let normalized = normalize_bilibili_input(&input)?;
+    let yt_dlp = locate_tool("yt-dlp", custom_yt_dlp.as_deref())
+        .ok_or_else(|| "未检测到 yt-dlp，请先将 yt-dlp.exe 放在软件同目录或手动选择路径".to_string())?;
+    let has_ffmpeg = locate_tool("ffmpeg", custom_ffmpeg.as_deref()).is_some();
+
+    let url_clone = normalized.clone();
+    let yt_clone = yt_dlp.clone();
+    let raw_json = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let mut cmd = Command::new(&yt_clone);
+        cmd.args(["-J", "--no-playlist", "--no-warnings", "--"])
+            .arg(&url_clone)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure_hidden_command(&mut cmd);
+        let output = cmd
+            .output()
+            .map_err(|e| format!("启动 yt-dlp 失败: {e}"))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "解析失败，请确认该视频为公开可访问内容".to_string()
+            } else {
+                format!("解析失败：{err}")
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    })
+    .await
+    .map_err(|e| format!("解析任务异常: {e}"))??;
+
+    let json: Value =
+        serde_json::from_str(&raw_json).map_err(|e| format!("解析返回数据异常: {e}"))?;
+
+    let id = json
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bilibili")
+        .to_string();
+    let title = json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("未命名 B 站视频")
+        .to_string();
+    let uploader = json
+        .get("uploader")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let duration = json.get("duration").and_then(|v| v.as_f64());
+    let raw_cover = json
+        .get("thumbnail")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let mut formats_out: Vec<BilibiliQualityOption> = Vec::new();
+    let mut best_muxed: Option<(u32, String, String)> = None; // (height, url, label)
+
+    if let Some(arr) = json.get("formats").and_then(|v| v.as_array()) {
+        let mut seen_heights_video: Vec<u32> = Vec::new();
+        for f in arr {
+            let fmt_id = match f.get("format_id").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            let ext = f
+                .get("ext")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mp4")
+                .to_string();
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let has_video = vcodec != "none";
+            let has_audio = acodec != "none";
+            if !has_video {
+                continue;
+            }
+            let height = f
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .map(|h| h as u32);
+            let file_size = f
+                .get("filesize")
+                .or_else(|| f.get("filesize_approx"))
+                .and_then(|v| v.as_u64());
+            let f_url = f.get("url").and_then(|v| v.as_str());
+
+            if has_audio {
+                let h_val = height.unwrap_or(0);
+                let label = if h_val > 0 {
+                    format!("{h_val}P · 直链 MP4（秒播）")
+                } else {
+                    format!("默认清晰度 · {ext}")
+                };
+                if let Some(u) = f_url {
+                    if is_allowed_media_url(u) {
+                        let prefer = best_muxed
+                            .as_ref()
+                            .map(|(bh, _, _)| {
+                                h_val > *bh || (h_val == *bh && ext.eq_ignore_ascii_case("mp4"))
+                            })
+                            .unwrap_or(true);
+                        if prefer {
+                            best_muxed = Some((
+                                h_val,
+                                u.to_string(),
+                                if h_val > 0 {
+                                    format!("{h_val}P")
+                                } else {
+                                    "默认画质".to_string()
+                                },
+                            ));
+                        }
+                    }
+                }
+                formats_out.push(BilibiliQualityOption {
+                    format_id: fmt_id,
+                    label,
+                    ext,
+                    height,
+                    has_audio: true,
+                    requires_ffmpeg: false,
+                    file_size,
+                });
+            } else if let Some(h) = height {
+                if !seen_heights_video.contains(&h) && h >= 480 {
+                    seen_heights_video.push(h);
+                    formats_out.push(BilibiliQualityOption {
+                        format_id: format!("{fmt_id}+bestaudio/best"),
+                        label: format!("{h}P 高清（音视频合并）"),
+                        ext: "mp4".to_string(),
+                        height: Some(h),
+                        has_audio: false,
+                        requires_ffmpeg: true,
+                        file_size,
+                    });
+                }
+            }
+        }
+    }
+
+    // Sort highest quality first; keep muxed streams clearly labelled
+    formats_out.sort_by(|a, b| {
+        let ha = a.height.unwrap_or(0);
+        let hb = b.height.unwrap_or(0);
+        hb.cmp(&ha).then_with(|| b.has_audio.cmp(&a.has_audio))
+    });
+
+    // Always put a friendly smart preset at the top
+    let smart_label = if has_ffmpeg {
+        "最佳画质（自动合并 MP4）".to_string()
+    } else {
+        "最佳直链 MP4（免 ffmpeg）".to_string()
+    };
+    let smart_format = if has_ffmpeg {
+        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
+    } else {
+        "b[ext=mp4]/b".to_string()
+    };
+    formats_out.insert(
+        0,
+        BilibiliQualityOption {
+            format_id: smart_format,
+            label: smart_label,
+            ext: "mp4".to_string(),
+            height: formats_out.iter().filter_map(|f| f.height).max(),
+            has_audio: !has_ffmpeg,
+            requires_ffmpeg: false,
+            file_size: None,
+        },
+    );
+
+    // Append direct audio-only extraction presets (keeps B站 audio original or converted cleanly)
+    formats_out.push(BilibiliQualityOption {
+        format_id: "audio:m4a".to_string(),
+        label: "仅音频 · M4A（原音轨）".to_string(),
+        ext: "m4a".to_string(),
+        height: None,
+        has_audio: true,
+        requires_ffmpeg: true,
+        file_size: None,
+    });
+    formats_out.push(BilibiliQualityOption {
+        format_id: "audio:mp3".to_string(),
+        label: "仅音频 · MP3".to_string(),
+        ext: "mp3".to_string(),
+        height: None,
+        has_audio: true,
+        requires_ffmpeg: true,
+        file_size: None,
+    });
+    formats_out.push(BilibiliQualityOption {
+        format_id: "audio:flac".to_string(),
+        label: "仅音频 · FLAC 无损封装".to_string(),
+        ext: "flac".to_string(),
+        height: None,
+        has_audio: true,
+        requires_ffmpeg: true,
+        file_size: None,
+    });
+
+    let port = ensure_proxy_port(&state).await?;
+
+    let (stream_url, stream_label) = match best_muxed {
+        Some((_, u, label)) => (
+            Some(register_proxy_target(&state, port, u, "video/mp4")),
+            Some(label),
+        ),
+        None => (None, None),
+    };
+
+    let cover_url = raw_cover
+        .filter(|u| is_allowed_media_url(u))
+        .map(|u| register_proxy_target(&state, port, u, "image/jpeg"));
+
+    Ok(BilibiliVideoInfo {
+        input_url: normalized,
+        id,
+        title,
+        uploader,
+        duration,
+        cover_url,
+        stream_url,
+        stream_label,
+        formats: formats_out,
+        has_ffmpeg,
+    })
+}
+
+#[tauri::command]
+pub fn start_bilibili_download(
+    app: AppHandle,
+    task_id: String,
+    input: String,
+    format_id: Option<String>,
+    output_dir: Option<String>,
+    custom_yt_dlp: Option<String>,
+    custom_ffmpeg: Option<String>,
+) -> Result<(), String> {
+    let normalized = normalize_bilibili_input(&input)?;
+    let yt_dlp = locate_tool("yt-dlp", custom_yt_dlp.as_deref())
+        .ok_or_else(|| "未检测到 yt-dlp，请先配置外置工具路径".to_string())?;
+    let ffmpeg = locate_tool("ffmpeg", custom_ffmpeg.as_deref());
+
+    let out_dir = match output_dir {
+        Some(ref s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
+        _ => default_download_dir(),
+    };
+    fs::create_dir_all(&out_dir).map_err(|e| format!("无法创建下载目录: {e}"))?;
+
+    let chosen_fmt = match format_id {
+        Some(ref s) if !s.trim().is_empty() && !s.trim().starts_with('-') => s.trim().to_string(),
+        _ if ffmpeg.is_some() => {
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best".to_string()
+        }
+        _ => "b[ext=mp4]/b".to_string(),
+    };
+
+    let emit_progress = |payload: BilibiliDownloadProgress| {
+        let _ = app.emit("bilibili-download-progress", payload);
+    };
+
+    emit_progress(BilibiliDownloadProgress {
+        task_id: task_id.clone(),
+        status: "starting".to_string(),
+        percent: 0.0,
+        speed: None,
+        eta: None,
+        file_path: None,
+        message: Some("正在启动下载任务…".to_string()),
+    });
+
+    std::thread::spawn(move || {
+        let mut cmd = Command::new(&yt_dlp);
+        cmd.arg("--no-playlist")
+            .arg("--no-warnings")
+            .arg("--newline")
+            .arg("--progress")
+            .arg("--no-simulate")
+            .arg("--print")
+            .arg("after_move:__PR_FILE__:%(filepath)s");
+        let audio_only_fmt: Option<&str> = match chosen_fmt.as_str() {
+            "audio:m4a" => Some("m4a"),
+            "audio:mp3" => Some("mp3"),
+            "audio:flac" => Some("flac"),
+            _ => None,
+        };
+
+        if let Some(a_fmt) = audio_only_fmt {
+            cmd.arg("-f")
+                .arg("bestaudio/best")
+                .arg("-x")
+                .arg("--audio-format")
+                .arg(a_fmt)
+                .arg("--audio-quality")
+                .arg("0");
+        } else {
+            cmd.arg("-f").arg(&chosen_fmt);
+        }
+
+        cmd.arg("-o")
+            .arg(out_dir.join("%(title).100s [%(id)s].%(ext)s"));
+
+        if let Some(ref ff_path) = ffmpeg {
+            if let Some(parent) = ff_path.parent() {
+                cmd.arg("--ffmpeg-location").arg(parent);
+            }
+            if audio_only_fmt.is_none() {
+                cmd.arg("--merge-output-format").arg("mp4");
+            }
+        }
+
+        cmd.arg("--").arg(&normalized);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        configure_hidden_command(&mut cmd);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = app.emit(
+                    "bilibili-download-progress",
+                    BilibiliDownloadProgress {
+                        task_id,
+                        status: "error".to_string(),
+                        percent: 0.0,
+                        speed: None,
+                        eta: None,
+                        file_path: None,
+                        message: Some(format!("启动 yt-dlp 失败: {e}")),
+                    },
+                );
+                return;
+            }
+        };
+
+        let mut final_file: Option<String> = None;
+        let mut last_err_line: Option<String> = None;
+
+        // Read stderr on a helper thread to avoid pipe deadlock
+        let stderr_handle = child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                let mut last: Option<String> = None;
+                for line in BufReader::new(err_pipe).lines().flatten() {
+                    let t = line.trim().to_string();
+                    if !t.is_empty() {
+                        last = Some(t);
+                    }
+                }
+                last
+            })
+        });
+
+        if let Some(stdout) = child.stdout.take() {
+            for line in BufReader::new(stdout).lines().flatten() {
+                if let Some(path) = line.strip_prefix("__PR_FILE__:") {
+                    final_file = Some(path.trim().to_string());
+                } else if line.contains("[Merger]") {
+                    let _ = app.emit(
+                        "bilibili-download-progress",
+                        BilibiliDownloadProgress {
+                            task_id: task_id.clone(),
+                            status: "merging".to_string(),
+                            percent: 99.0,
+                            speed: None,
+                            eta: None,
+                            file_path: None,
+                            message: Some("正在合并音视频轨…".to_string()),
+                        },
+                    );
+                } else if let Some((pct, speed, eta)) = parse_progress_line(&line) {
+                    let _ = app.emit(
+                        "bilibili-download-progress",
+                        BilibiliDownloadProgress {
+                            task_id: task_id.clone(),
+                            status: "downloading".to_string(),
+                            percent: pct,
+                            speed,
+                            eta,
+                            file_path: None,
+                            message: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        if let Some(h) = stderr_handle {
+            last_err_line = h.join().ok().flatten();
+        }
+
+        match child.wait() {
+            Ok(status) if status.success() => {
+                let _ = app.emit(
+                    "bilibili-download-progress",
+                    BilibiliDownloadProgress {
+                        task_id,
+                        status: "done".to_string(),
+                        percent: 100.0,
+                        speed: None,
+                        eta: None,
+                        file_path: final_file,
+                        message: Some("下载完成".to_string()),
+                    },
+                );
+            }
+            _ => {
+                let msg = last_err_line.unwrap_or_else(|| "下载失败，请检查链接或网络".to_string());
+                let _ = app.emit(
+                    "bilibili-download-progress",
+                    BilibiliDownloadProgress {
+                        task_id,
+                        status: "error".to_string(),
+                        percent: 0.0,
+                        speed: None,
+                        eta: None,
+                        file_path: None,
+                        message: Some(msg),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioExtractProgress {
+    pub task_id: String,
+    pub status: String, // "starting" | "extracting" | "done" | "error"
+    pub percent: f32,
+    pub output_path: Option<String>,
+    pub message: Option<String>,
+}
+
+fn sanitize_stem(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "extracted_audio".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+fn parse_ffmpeg_time_seconds(line: &str) -> Option<f64> {
+    let idx = line.find("out_time_ms=")?;
+    let rest = line[idx + 12..].trim();
+    let micro: f64 = rest.parse().ok()?;
+    if micro.is_finite() && micro >= 0.0 {
+        Some(micro / 1_000_000.0)
+    } else {
+        None
+    }
+}
+
+fn unique_output_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
+    if !first.exists() {
+        return first;
+    }
+    for i in 2..999 {
+        let candidate = dir.join(format!("{stem}_{i}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}_{}.{ext}", new_token()))
+}
+
+#[tauri::command]
+pub fn extract_audio(
+    app: AppHandle,
+    task_id: String,
+    input_path: String,
+    output_format: String, // "copy" | "m4a" | "mp3" | "flac" | "wav"
+    output_dir: Option<String>,
+    start_sec: Option<f64>,
+    end_sec: Option<f64>,
+    total_duration: Option<f64>,
+    custom_ffmpeg: Option<String>,
+) -> Result<(), String> {
+    let src = PathBuf::from(input_path.trim());
+    if !src.is_file() {
+        return Err("找不到原视频文件，请确认文件未被移动或删除".to_string());
+    }
+
+    let ffmpeg = locate_tool("ffmpeg", custom_ffmpeg.as_deref())
+        .ok_or_else(|| "未检测到 ffmpeg.exe，请先将其放在软件同目录或手动选择路径".to_string())?;
+
+    let fmt = output_format.trim().to_ascii_lowercase();
+    let (ext, codec_args): (&str, Vec<&str>) = match fmt.as_str() {
+        "copy" => ("m4a", vec!["-c:a", "copy"]),
+        "m4a" => ("m4a", vec!["-c:a", "aac", "-b:a", "256k"]),
+        "mp3" => ("mp3", vec!["-c:a", "libmp3lame", "-b:a", "320k"]),
+        "flac" => ("flac", vec!["-c:a", "flac"]),
+        "wav" => ("wav", vec!["-c:a", "pcm_s16le"]),
+        _ => return Err("不支持的输出音频格式".to_string()),
+    };
+
+    let out_dir = match output_dir {
+        Some(ref s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
+        _ => src
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(default_download_dir),
+    };
+    fs::create_dir_all(&out_dir).map_err(|e| format!("无法创建输出目录: {e}"))?;
+
+    let valid_start = start_sec.filter(|v| v.is_finite() && *v >= 0.0);
+    let valid_end = end_sec.filter(|v| v.is_finite() && *v > 0.0);
+    if let (Some(s), Some(e)) = (valid_start, valid_end) {
+        if e <= s + 0.1 {
+            return Err("结束时间必须大于开始时间".to_string());
+        }
+    }
+
+    let base_stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(sanitize_stem)
+        .unwrap_or_else(|| "extracted_audio".to_string());
+    let suffix = match (valid_start, valid_end) {
+        (Some(s), Some(e)) => format!("_{}-{}", s.floor() as u64, e.floor() as u64),
+        _ => "_audio".to_string(),
+    };
+    let target_path = unique_output_path(&out_dir, &format!("{base_stem}{suffix}"), ext);
+
+    let expected_dur = match (valid_start, valid_end) {
+        (Some(s), Some(e)) => Some((e - s).max(0.5)),
+        (None, Some(e)) => Some(e.max(0.5)),
+        (Some(s), None) => total_duration.map(|d| (d - s).max(0.5)),
+        (None, None) => total_duration.filter(|d| d.is_finite() && *d > 0.0),
+    };
+
+    let _ = app.emit(
+        "audio-extract-progress",
+        AudioExtractProgress {
+            task_id: task_id.clone(),
+            status: "starting".to_string(),
+            percent: 0.0,
+            output_path: None,
+            message: Some("正在调用 ffmpeg 提取音频…".to_string()),
+        },
+    );
+
+    std::thread::spawn(move || {
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.arg("-y").arg("-hide_banner").arg("-nostats").arg("-progress").arg("pipe:1");
+
+        if let Some(s) = valid_start {
+            cmd.arg("-ss").arg(format!("{s:.3}"));
+        }
+        cmd.arg("-i").arg(&src);
+        if let Some(e) = valid_end {
+            let clip_len = match valid_start {
+                Some(s) => (e - s).max(0.1),
+                None => e,
+            };
+            cmd.arg("-t").arg(format!("{clip_len:.3}"));
+        }
+        cmd.arg("-vn");
+        for a in codec_args {
+            cmd.arg(a);
+        }
+        cmd.arg(&target_path);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        configure_hidden_command(&mut cmd);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = app.emit(
+                    "audio-extract-progress",
+                    AudioExtractProgress {
+                        task_id,
+                        status: "error".to_string(),
+                        percent: 0.0,
+                        output_path: None,
+                        message: Some(format!("启动 ffmpeg 失败: {e}")),
+                    },
+                );
+                return;
+            }
+        };
+
+        let stderr_handle = child.stderr.take().map(|err_pipe| {
+            std::thread::spawn(move || {
+                let mut lines: Vec<String> = Vec::new();
+                for line in BufReader::new(err_pipe).lines().flatten() {
+                    let t = line.trim().to_string();
+                    if !t.is_empty() {
+                        lines.push(t);
+                        if lines.len() > 6 {
+                            lines.remove(0);
+                        }
+                    }
+                }
+                lines.join(" ")
+            })
+        });
+
+        if let Some(stdout) = child.stdout.take() {
+            for line in BufReader::new(stdout).lines().flatten() {
+                if let Some(sec) = parse_ffmpeg_time_seconds(&line) {
+                    let pct = expected_dur
+                        .map(|d| ((sec / d) * 100.0).clamp(0.0, 99.0) as f32)
+                        .unwrap_or(50.0);
+                    let _ = app.emit(
+                        "audio-extract-progress",
+                        AudioExtractProgress {
+                            task_id: task_id.clone(),
+                            status: "extracting".to_string(),
+                            percent: pct,
+                            output_path: None,
+                            message: None,
+                        },
+                    );
+                }
+            }
+        }
+
+        let err_tail = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+
+        match child.wait() {
+            Ok(status) if status.success() => {
+                let _ = app.emit(
+                    "audio-extract-progress",
+                    AudioExtractProgress {
+                        task_id,
+                        status: "done".to_string(),
+                        percent: 100.0,
+                        output_path: Some(target_path.to_string_lossy().to_string()),
+                        message: Some("音频提取完成".to_string()),
+                    },
+                );
+            }
+            _ => {
+                let _ = fs::remove_file(&target_path);
+                let hint = if fmt == "copy" {
+                    "原音轨编码可能不兼容 M4A 容器，请改用 FLAC（无损）或 MP3 重试。"
+                } else {
+                    "提取失败，请检查原文件是否包含音轨。"
+                };
+                let msg = if err_tail.is_empty() {
+                    hint.to_string()
+                } else {
+                    format!("{hint}（{err_tail}）")
+                };
+                let _ = app.emit(
+                    "audio-extract-progress",
+                    AudioExtractProgress {
+                        task_id,
+                        status: "error".to_string(),
+                        percent: 0.0,
+                        output_path: None,
+                        message: Some(msg),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(())
+}

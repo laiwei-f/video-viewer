@@ -16,8 +16,8 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: '净影 视频播放器',
-          short_name: '净影',
+          name: '映月 视频播放器',
+          short_name: '映月',
           description: '简洁无广告的多格式视频播放器，支持倍速播放、外挂字幕、电视投屏、离线缓存与后台播放。',
           theme_color: '#0A0B0D',
           background_color: '#0A0B0D',

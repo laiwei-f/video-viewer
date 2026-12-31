@@ -136,3 +136,180 @@ export function getFileSignatureKey(file: File): string {
 export function getBaseNameFromPath(filePath: string): string {
   return filePath.split(/[/\\]/).pop() || filePath;
 }
+
+/* ---------- Bilibili Desktop Integration (external yt-dlp + optional ffmpeg) ---------- */
+
+export interface ExternalToolStatus {
+  ytDlpPath: string | null;
+  ytDlpVersion: string | null;
+  ffmpegPath: string | null;
+  appDir: string;
+  defaultDownloadDir: string;
+}
+
+export interface BilibiliQualityOption {
+  formatId: string;
+  label: string;
+  ext: string;
+  height?: number;
+  hasAudio: boolean;
+  requiresFfmpeg: boolean;
+  fileSize?: number;
+}
+
+export interface BilibiliVideoInfo {
+  inputUrl: string;
+  id: string;
+  title: string;
+  uploader?: string;
+  duration?: number;
+  coverUrl?: string;
+  streamUrl?: string;
+  streamLabel?: string;
+  formats: BilibiliQualityOption[];
+  hasFfmpeg: boolean;
+}
+
+export interface BilibiliDownloadProgress {
+  taskId: string;
+  status: 'starting' | 'downloading' | 'merging' | 'done' | 'error';
+  percent: number;
+  speed?: string;
+  eta?: string;
+  filePath?: string;
+  message?: string;
+}
+
+export async function getBilibiliToolStatus(
+  customYtDlp?: string,
+  customFfmpeg?: string
+): Promise<ExternalToolStatus | null> {
+  if (!isTauriEnv()) return null;
+  const {invoke} = await import('@tauri-apps/api/core');
+  return invoke<ExternalToolStatus>('get_bilibili_tool_status', {
+    customYtDlp: customYtDlp || null,
+    customFfmpeg: customFfmpeg || null,
+  });
+}
+
+export async function openLocalFolder(path: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  const {invoke} = await import('@tauri-apps/api/core');
+  await invoke('open_local_folder', {path});
+}
+
+export async function pickExecutableDialog(title: string): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  const {open} = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({
+    multiple: false,
+    title,
+    filters: [
+      {
+        name: '可执行文件',
+        extensions: ['exe'],
+      },
+    ],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickDirectoryDialog(title: string): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  const {open} = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({
+    multiple: false,
+    directory: true,
+    title,
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function parseBilibiliVideo(
+  input: string,
+  customYtDlp?: string,
+  customFfmpeg?: string
+): Promise<BilibiliVideoInfo> {
+  const {invoke} = await import('@tauri-apps/api/core');
+  return invoke<BilibiliVideoInfo>('parse_bilibili_video', {
+    input,
+    customYtDlp: customYtDlp || null,
+    customFfmpeg: customFfmpeg || null,
+  });
+}
+
+export async function startBilibiliDownload(params: {
+  taskId: string;
+  input: string;
+  formatId?: string;
+  outputDir?: string;
+  customYtDlp?: string;
+  customFfmpeg?: string;
+}): Promise<void> {
+  const {invoke} = await import('@tauri-apps/api/core');
+  await invoke('start_bilibili_download', {
+    taskId: params.taskId,
+    input: params.input,
+    formatId: params.formatId || null,
+    outputDir: params.outputDir || null,
+    customYtDlp: params.customYtDlp || null,
+    customFfmpeg: params.customFfmpeg || null,
+  });
+}
+
+export async function listenBilibiliDownloadProgress(
+  handler: (progress: BilibiliDownloadProgress) => void
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const {listen} = await import('@tauri-apps/api/event');
+  const unlisten = await listen<BilibiliDownloadProgress>(
+    'bilibili-download-progress',
+    (event) => handler(event.payload)
+  );
+  return unlisten;
+}
+
+export type AudioExtractFormat = 'copy' | 'm4a' | 'mp3' | 'flac' | 'wav';
+
+export interface AudioExtractProgress {
+  taskId: string;
+  status: 'starting' | 'extracting' | 'done' | 'error';
+  percent: number;
+  outputPath?: string;
+  message?: string;
+}
+
+export async function extractAudioDesktop(params: {
+  taskId: string;
+  inputPath: string;
+  outputFormat: AudioExtractFormat;
+  outputDir?: string;
+  startSec?: number;
+  endSec?: number;
+  totalDuration?: number;
+  customFfmpeg?: string;
+}): Promise<void> {
+  const {invoke} = await import('@tauri-apps/api/core');
+  await invoke('extract_audio', {
+    taskId: params.taskId,
+    inputPath: params.inputPath,
+    outputFormat: params.outputFormat,
+    outputDir: params.outputDir || null,
+    startSec: params.startSec ?? null,
+    endSec: params.endSec ?? null,
+    totalDuration: params.totalDuration ?? null,
+    customFfmpeg: params.customFfmpeg || null,
+  });
+}
+
+export async function listenAudioExtractProgress(
+  handler: (progress: AudioExtractProgress) => void
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const {listen} = await import('@tauri-apps/api/event');
+  const unlisten = await listen<AudioExtractProgress>(
+    'audio-extract-progress',
+    (event) => handler(event.payload)
+  );
+  return unlisten;
+}

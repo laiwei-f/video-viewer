@@ -98,9 +98,22 @@ export interface PlaybackPreferences {
   muted: boolean;
   aspectRatio: AspectRatioMode;
   autoPlayNext: boolean;
-  loopMode: 'none' | 'one' | 'all';
+  loopMode: 'none' | 'one' | 'all' | 'pause';
   subtitleStyle: SubtitleStyle;
   playlistOpen: boolean;
+  libraryCardWidth: number;
+  theme?: 'dark' | 'paper';
+}
+
+export interface VideoMarker {
+  id: string;
+  videoKey: string;
+  videoTitle: string;
+  type: 'point' | 'range';
+  startTime: number;
+  endTime?: number;
+  label: string;
+  createdAt: number;
 }
 
 export interface CacheProgress {
@@ -118,4 +131,4 @@ export interface SavedProgressEntry {
   updatedAt: number;
 }
 
-export type AppSection = 'cinema' | 'library' | 'offline' | 'formats';
+export type AppSection = 'cinema' | 'library' | 'records' | 'offline' | 'formats';

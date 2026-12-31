@@ -1,4 +1,4 @@
-name: Build Windows EXE
+name: Build Windows Portable EXE
 
 on:
   push:
@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       include_samples:
-        description: '保留内置示范视频（关闭可再减小约 3MB 体积）'
+        description: '保留内置示范视频（关闭可再减小体积）'
         required: false
         type: boolean
         default: true
@@ -51,36 +51,33 @@ jobs:
         run: |
           rm -rf public/samples/*.mp4 public/samples/*.webm
 
-      - name: Build Tauri Windows EXE & NSIS Installer
+      - name: Build Tauri Windows Portable EXE (no installer)
         shell: bash
         env:
           TAURI_ENV_PLATFORM: windows
         run: |
-          npx --yes @tauri-apps/cli@^2 build --target x86_64-pc-windows-msvc
+          npx --yes @tauri-apps/cli@^2 build --no-bundle --target x86_64-pc-windows-msvc
 
       - name: Prepare portable EXE and print size summary
         shell: bash
         run: |
           mkdir -p release-out
-          cp src-tauri/target/x86_64-pc-windows-msvc/release/purereel.exe release-out/PureReel-Portable.exe
-          if ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe 1>/dev/null 2>&1; then
-            cp src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe release-out/
-          fi
-          echo "### Build Artifacts" >> "$GITHUB_STEP_SUMMARY"
+          cp src-tauri/target/x86_64-pc-windows-msvc/release/purereel.exe release-out/PureReel.exe
+          echo "### Build Artifact" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          ls -lh release-out/ >> "$GITHUB_STEP_SUMMARY"
-          ls -lh release-out/
+          ls -lh release-out/PureReel.exe >> "$GITHUB_STEP_SUMMARY"
+          ls -lh release-out/PureReel.exe
 
-      - name: Upload Windows EXE Artifacts
+      - name: Upload Windows Portable EXE
         uses: actions/upload-artifact@v4
         with:
-          name: PureReel-Windows-x64
-          path: release-out/*.exe
+          name: PureReel-Windows-Portable-x64
+          path: release-out/PureReel.exe
           retention-days: 30
 
       - name: Publish GitHub Release on tag push
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release-out/*.exe
+          files: release-out/PureReel.exe
           generate_release_notes: true

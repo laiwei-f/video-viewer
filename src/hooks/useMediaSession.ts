@@ -66,7 +66,7 @@ export function useMediaSession({
       navigator.mediaSession.metadata = new MediaMetadata({
         title: itemTitle,
         artist: itemArtist,
-        album: '净影',
+        album: '映月',
         artwork,
       });
     } catch {

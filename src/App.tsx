@@ -1,14 +1,18 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
+  AudioLines,
+  Bookmark,
   Cast,
   Check,
   Download,
   Film,
+  Flag,
   HardDrive,
   Headphones,
   Info,
   Loader2,
   Maximize2,
+  Moon,
   PanelRightOpen,
   Pause,
   Play,
@@ -16,12 +20,16 @@ import {
   Repeat,
   Repeat1,
   Subtitles,
+  Sun,
   Upload,
   WifiOff,
+  X,
 } from 'lucide-react';
 import {AddMediaModal} from './components/AddMediaModal';
 import {CastModal} from './components/CastModal';
+import {ExtractAudioModal, type ExtractAudioRange} from './components/ExtractAudioModal';
 import {FormatSupportView} from './components/FormatSupportView';
+import {MarkersView} from './components/MarkersView';
 import {MediaLibrary} from './components/MediaLibrary';
 import {OfflineCacheView} from './components/OfflineCacheView';
 import {PlaylistSidebar} from './components/PlaylistSidebar';
@@ -41,6 +49,7 @@ import type {
   SubtitleStyle,
   SubtitleTrack,
   VideoItem,
+  VideoMarker,
 } from './types/media';
 import {
   deleteFileHandle,
@@ -78,10 +87,13 @@ import {
   normalizePathKey,
   readLocalSubtitleFromPath,
 } from './utils/tauriBridge';
+import {queueVideoCoverExtraction} from './utils/thumbnailExtractor';
 
 const PREFS_KEY = 'purereel_prefs_v2';
 const PROGRESS_KEY = 'purereel_progress_v2';
 const LIBRARY_REFS_KEY = 'purereel_library_refs_v2';
+const DELETED_SAMPLES_KEY = 'purereel_deleted_samples_v1';
+const MARKERS_KEY = 'purereel_markers_v1';
 const LEGACY_POSITIONS_KEY = 'purereel_positions_v1';
 const LEGACY_STREAMS_KEY = 'purereel_streams_v1';
 
@@ -93,6 +105,8 @@ const DEFAULT_PREFS: PlaybackPreferences = {
   autoPlayNext: true,
   loopMode: 'none',
   playlistOpen: true,
+  libraryCardWidth: 280,
+  theme: 'dark',
   subtitleStyle: {
     fontSize: 20,
     bgOpacity: 0.55,
@@ -124,10 +138,11 @@ function loadInitialProgress(): Record<string, SavedProgressEntry> {
   return migrated;
 }
 
-function loadInitialLibrary(): VideoItem[] {
+function loadInitialLibrary(deletedSampleIds: string[]): VideoItem[] {
   const savedRefs = loadJson<VideoItem[]>(LIBRARY_REFS_KEY, []);
   const legacyStreams = savedRefs.length === 0 ? loadJson<VideoItem[]>(LEGACY_STREAMS_KEY, []) : [];
   const tauri = isTauriEnv();
+  const deletedSet = new Set(deletedSampleIds);
 
   const restoredRefs: VideoItem[] = [...savedRefs, ...legacyStreams].map((item) => {
     if (item.sourceKind === 'local') {
@@ -141,7 +156,7 @@ function loadInitialLibrary(): VideoItem[] {
   });
 
   const seenIds = new Set(restoredRefs.map((i) => i.id));
-  const samples = SAMPLE_VIDEOS.filter((s) => !seenIds.has(s.id)).map((s) => ({
+  const samples = SAMPLE_VIDEOS.filter((s) => !seenIds.has(s.id) && !deletedSet.has(s.id)).map((s) => ({
     ...s,
     progressKey: s.id,
   }));
@@ -159,6 +174,8 @@ export default function App() {
   const progressMapRef = useRef<Record<string, SavedProgressEntry>>({});
   const progressPersistTimerRef = useRef<number | null>(null);
   const autoplayPendingRef = useRef<boolean>(false);
+  const pendingMarkerSeekRef = useRef<{videoId: string; time: number} | null>(null);
+  const activeLoopRangeRef = useRef<{start: number; end: number} | null>(null);
 
   const [section, setSection] = useState<AppSection>('cinema');
   const [prefs, setPrefs] = useState<PlaybackPreferences>(() => {
@@ -178,12 +195,23 @@ export default function App() {
     return init;
   });
 
-  // Media library state
-  const [library, setLibrary] = useState<VideoItem[]>(loadInitialLibrary);
-  const [activeId, setActiveId] = useState<string>(() => {
-    const init = loadInitialLibrary();
-    return init[0]?.id || SAMPLE_VIDEOS[0].id;
-  });
+  const [deletedSampleIds, setDeletedSampleIds] = useState<string[]>(() =>
+    loadJson<string[]>(DELETED_SAMPLES_KEY, [])
+  );
+  const [markers, setMarkers] = useState<VideoMarker[]>(() =>
+    loadJson<VideoMarker[]>(MARKERS_KEY, [])
+  );
+  const [pendingRangeStart, setPendingRangeStart] = useState<number | null>(null);
+  const [activeLoopRange, setActiveLoopRange] = useState<{start: number; end: number} | null>(null);
+  activeLoopRangeRef.current = activeLoopRange;
+
+  // Media library state (initialized once without double-calling loader)
+  const initialLibraryRef = useRef<VideoItem[] | null>(null);
+  if (!initialLibraryRef.current) {
+    initialLibraryRef.current = loadInitialLibrary(loadJson<string[]>(DELETED_SAMPLES_KEY, []));
+  }
+  const [library, setLibrary] = useState<VideoItem[]>(initialLibraryRef.current);
+  const [activeId, setActiveId] = useState<string>(() => initialLibraryRef.current?.[0]?.id || '');
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
   const [reloadSeed, setReloadSeed] = useState(0);
 
@@ -210,6 +238,9 @@ export default function App() {
   const [subtitlePanelOpen, setSubtitlePanelOpen] = useState(false);
   const [castModalOpen, setCastModalOpen] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
+  const [extractModalOpen, setExtractModalOpen] = useState(false);
+  const [extractTargetItem, setExtractTargetItem] = useState<VideoItem | null>(null);
+  const [extractInitialRange, setExtractInitialRange] = useState<ExtractAudioRange | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -282,14 +313,37 @@ export default function App() {
     [flushProgressToStorage]
   );
 
-  // Persist prefs & cleanup timer
+  // Persist prefs, sync theme (暖纸白 / 暗夜黑), deleted sample ids, markers & cleanup timer
   useEffect(() => {
+    const activeTheme = prefs.theme === 'paper' ? 'paper' : 'dark';
+    document.documentElement.dataset.theme = activeTheme;
+    document.documentElement.classList.toggle('dark', activeTheme === 'dark');
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', activeTheme === 'paper' ? '#F5F0E6' : '#0A0B0D');
+    }
     try {
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
     } catch {
       // ignore quota errors
     }
   }, [prefs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DELETED_SAMPLES_KEY, JSON.stringify(deletedSampleIds));
+    } catch {
+      // ignore
+    }
+  }, [deletedSampleIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MARKERS_KEY, JSON.stringify(markers));
+    } catch {
+      // ignore
+    }
+  }, [markers]);
 
   useEffect(() => {
     return () => {
@@ -301,7 +355,7 @@ export default function App() {
   useEffect(() => {
     try {
       const refs = library
-        .filter((i) => i.sourceKind !== 'sample')
+        .filter((i) => i.sourceKind !== 'sample' && !(i.sourceKind === 'stream' && i.src.includes('://127.0.0.1:') && i.src.includes('/stream/')))
         .map((i) => ({
           id: i.id,
           title: i.title,
@@ -560,12 +614,16 @@ export default function App() {
 
   // Navigation helpers (save current video progress immediately before switching!)
   const selectVideo = useCallback(
-    (item: VideoItem, autoPlay = true) => {
+    (item: VideoItem, autoPlay = true, preserveLoopRange = false) => {
       const v = videoRef.current;
       const currentActive = activeItemRef.current;
       if (v && currentActive && !v.ended && v.currentTime > 1) {
         saveProgress(currentActive, v.currentTime, v.duration, true);
       }
+      if (!preserveLoopRange) {
+        setActiveLoopRange(null);
+      }
+      setPendingRangeStart(null);
       autoplayPendingRef.current = autoPlay && !item.needsRebind;
       setActiveId(item.id);
       setSection('cinema');
@@ -631,6 +689,17 @@ export default function App() {
     };
     const onCanPlay = () => {
       setIsBuffering(false);
+      const pendingSeek = pendingMarkerSeekRef.current;
+      const cur = activeItemRef.current;
+      if (pendingSeek && cur && pendingSeek.videoId === cur.id) {
+        pendingMarkerSeekRef.current = null;
+        try {
+          v.currentTime = Math.max(0, Math.min(v.duration || Infinity, pendingSeek.time));
+          setCurrentTime(v.currentTime);
+        } catch {
+          // ignore
+        }
+      }
       if (autoplayPendingRef.current && v.paused) {
         autoplayPendingRef.current = false;
         v.play().catch(() => {});
@@ -660,6 +729,12 @@ export default function App() {
       v.muted = prefsRef.current.muted;
     };
     const onTimeUpdate = () => {
+      const loop = activeLoopRangeRef.current;
+      if (loop && loop.end > loop.start + 0.2 && v.currentTime >= loop.end) {
+        v.currentTime = loop.start;
+        setCurrentTime(loop.start);
+        return;
+      }
       setCurrentTime(v.currentTime);
       if (v.buffered.length > 0) {
         const end = v.buffered.end(v.buffered.length - 1);
@@ -681,6 +756,8 @@ export default function App() {
       if (prefsRef.current.loopMode === 'one') {
         v.currentTime = 0;
         v.play().catch(() => {});
+      } else if (prefsRef.current.loopMode === 'pause') {
+        // Stay paused after current video finishes
       } else if (prefsRef.current.loopMode === 'all' || prefsRef.current.autoPlayNext) {
         playNextRef.current();
       }
@@ -786,6 +863,177 @@ export default function App() {
   const handleTogglePlaylist = useCallback(() => {
     setPrefs((prev) => ({...prev, playlistOpen: !prev.playlistOpen}));
   }, []);
+
+  const handleChangeCardWidth = useCallback((width: number) => {
+    const clamped = Math.max(180, Math.min(480, Math.round(width)));
+    setPrefs((prev) => ({...prev, libraryCardWidth: clamped}));
+  }, []);
+
+  // Extract real video thumbnail covers in background (zero-copy, sequential queue)
+  const scheduleCoverExtraction = useCallback((itemId: string, src: string) => {
+    if (!src) return;
+    queueVideoCoverExtraction(src, (meta) => {
+      if (!meta.poster && !meta.duration && !meta.resolution) return;
+      setLibrary((prev) =>
+        prev.map((it) => {
+          if (it.id !== itemId) return it;
+          return {
+            ...it,
+            poster: meta.poster || it.poster,
+            duration: meta.duration || it.duration,
+            resolution: meta.resolution || it.resolution,
+          };
+        })
+      );
+    });
+  }, []);
+
+  // Backfill covers on startup for Tauri local references that don't have a poster yet
+  const coverBackfillDoneRef = useRef(false);
+  useEffect(() => {
+    if (coverBackfillDoneRef.current || !isTauriEnv()) return;
+    coverBackfillDoneRef.current = true;
+    const missing = library.filter((i) => i.sourceKind === 'local' && i.localPath && !i.poster);
+    if (missing.length === 0) return;
+    (async () => {
+      for (const item of missing) {
+        if (!item.localPath) continue;
+        try {
+          const url = await convertLocalPathToUrl(item.localPath);
+          scheduleCoverExtraction(item.id, url);
+        } catch {
+          // ignore
+        }
+      }
+    })();
+  }, [library, scheduleCoverExtraction]);
+
+  // Markers for current video
+  const activeVideoKey = activeItem ? activeItem.progressKey || activeItem.id : null;
+  const activeMarkers = useMemo(
+    () => (activeVideoKey ? markers.filter((m) => m.videoKey === activeVideoKey) : []),
+    [markers, activeVideoKey]
+  );
+
+  const handleAddPointMarker = useCallback(
+    (customLabel?: string) => {
+      const cur = activeItemRef.current;
+      if (!cur) return;
+      const t = videoRef.current?.currentTime ?? 0;
+      const key = cur.progressKey || cur.id;
+      const newMarker: VideoMarker = {
+        id: `mk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        videoKey: key,
+        videoTitle: cur.title,
+        type: 'point',
+        startTime: Math.max(0, t),
+        label: customLabel?.trim() || `时间点 ${formatTime(t)}`,
+        createdAt: Date.now(),
+      };
+      setMarkers((prev) => [newMarker, ...prev]);
+      showToast(`已标记时间点 ${formatTime(t)}`);
+    },
+    [showToast]
+  );
+
+  const handleToggleRangeMarker = useCallback(
+    (customLabel?: string) => {
+      const cur = activeItemRef.current;
+      if (!cur) return;
+      const t = Math.max(0, videoRef.current?.currentTime ?? 0);
+      if (pendingRangeStart === null) {
+        setPendingRangeStart(t);
+        showToast(`已设起点 ${formatTime(t)}，播放到结束处再点一次完成标记`);
+        return;
+      }
+      const start = Math.min(pendingRangeStart, t);
+      const end = Math.max(pendingRangeStart, t);
+      if (end - start < 0.5) {
+        showToast('时间段太短，请继续播放后再设终点');
+        return;
+      }
+      const key = cur.progressKey || cur.id;
+      const newMarker: VideoMarker = {
+        id: `mk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        videoKey: key,
+        videoTitle: cur.title,
+        type: 'range',
+        startTime: start,
+        endTime: end,
+        label: customLabel?.trim() || `片段 ${formatTime(start)} – ${formatTime(end)}`,
+        createdAt: Date.now(),
+      };
+      setMarkers((prev) => [newMarker, ...prev]);
+      setPendingRangeStart(null);
+      showToast(`已标记时间段 ${formatTime(start)} – ${formatTime(end)}`);
+    },
+    [pendingRangeStart, showToast]
+  );
+
+  const handleAddPointMarkerQuick = useCallback(() => {
+    handleAddPointMarker();
+  }, [handleAddPointMarker]);
+
+  const handleClearLoopRange = useCallback(() => {
+    setActiveLoopRange(null);
+  }, []);
+
+  const handleCancelPendingRange = useCallback(() => {
+    setPendingRangeStart(null);
+  }, []);
+
+  const handleOpenRecordsView = useCallback(() => {
+    setSection('records');
+  }, []);
+
+  const handleUpdateMarker = useCallback((id: string, patch: Partial<Pick<VideoMarker, 'label'>>) => {
+    setMarkers((prev) => prev.map((m) => (m.id === id ? {...m, ...patch} : m)));
+  }, []);
+
+  const handleDeleteMarker = useCallback(
+    (id: string) => {
+      setMarkers((prev) => prev.filter((m) => m.id !== id));
+      showToast('已删除标记');
+    },
+    [showToast]
+  );
+
+  const handleClearMarkers = useCallback(
+    (ids: string[]) => {
+      const removeSet = new Set(ids);
+      setMarkers((prev) => prev.filter((m) => !removeSet.has(m.id)));
+      showToast(`已清空 ${ids.length} 条记录`);
+    },
+    [showToast]
+  );
+
+  const handleJumpToMarker = useCallback(
+    (marker: VideoMarker, loopRange = false) => {
+      const target = library.find(
+        (i) => (i.progressKey || i.id) === marker.videoKey || i.id === marker.videoKey
+      );
+      if (!target) {
+        showToast('原视频已不在播放列表中');
+        return;
+      }
+      if (loopRange && marker.type === 'range' && marker.endTime !== undefined && marker.endTime > marker.startTime) {
+        setActiveLoopRange({start: marker.startTime, end: marker.endTime});
+        showToast(`已开启区间循环 ${formatTime(marker.startTime)} – ${formatTime(marker.endTime)}`);
+      } else {
+        setActiveLoopRange(null);
+      }
+
+      if (target.id === activeId && !target.needsRebind) {
+        handleSeek(marker.startTime);
+        setSection('cinema');
+        videoRef.current?.play().catch(() => {});
+      } else {
+        pendingMarkerSeekRef.current = {videoId: target.id, time: marker.startTime};
+        selectVideo(target, true, loopRange);
+      }
+    },
+    [library, activeId, handleSeek, selectVideo, showToast]
+  );
 
   const handleToggleSubtitlesQuick = useCallback(() => {
     if (activeSubtitleId) {
@@ -1049,6 +1297,14 @@ export default function App() {
 
       const first = addedItems[0];
       selectVideo(first, true);
+      // Extract covers in background for imported local paths
+      for (const added of addedItems) {
+        if (added.localPath && !added.poster) {
+          convertLocalPathToUrl(added.localPath)
+            .then((url) => scheduleCoverExtraction(added.id, url))
+            .catch(() => {});
+        }
+      }
       const saved = progressMap[first.progressKey || first.id];
       showToast(
         addedItems.length === 1
@@ -1058,7 +1314,7 @@ export default function App() {
           : `已加入 ${addedItems.length} 个本地视频（仅记录路径）`
       );
     },
-    [handleUploadSubtitlePath, progressMap, selectVideo, showToast]
+    [handleUploadSubtitlePath, progressMap, scheduleCoverExtraction, selectVideo, showToast]
   );
 
   // Add local files in Web browser — ZERO COPY by default! Uses deterministic signature to resume progress next time
@@ -1150,6 +1406,12 @@ export default function App() {
 
       const first = newItems[0];
       selectVideo(first, true);
+      // Extract real thumbnail covers from imported local files (zero video bytes copied)
+      for (const added of newItems) {
+        if (added.src) {
+          scheduleCoverExtraction(added.id, added.src);
+        }
+      }
       const saved = progressMap[first.progressKey || first.id];
       showToast(
         newItems.length === 1
@@ -1159,7 +1421,7 @@ export default function App() {
           : `已添加 ${newItems.length} 个视频（不复制原文件）`
       );
     },
-    [handleUploadSubtitle, progressMap, refreshStorageUsage, selectVideo, showToast]
+    [handleUploadSubtitle, progressMap, refreshStorageUsage, scheduleCoverExtraction, selectVideo, showToast]
   );
 
   // Restore permission / rebind a browser-only local reference across sessions
@@ -1196,35 +1458,40 @@ export default function App() {
     [handleAddLocalFiles]
   );
 
-  // Add streaming URL
+  // Add streaming URL (also supports local proxied Bilibili streams)
   const handleAddStreamUrl = useCallback(
-    (url: string, title: string, subtitle?: SubtitleTrack) => {
-      const format = detectVideoFormat(url);
+    (url: string, title: string, subtitle?: SubtitleTrack, poster?: string, duration?: number) => {
+      const isBiliProxy = url.includes('://127.0.0.1:') && url.includes('/stream/');
+      const format = isBiliProxy ? 'MP4' : detectVideoFormat(url);
       const key = `url:${url.trim()}`;
       const saved = progressMap[key];
       const item: VideoItem = {
         id: key,
         progressKey: key,
         title,
-        subtitle: `网络串流 · ${format}`,
+        subtitle: isBiliProxy ? 'B站直连播放 · 临时流' : `网络串流 · ${format}`,
         src: url,
+        poster,
         format: format === 'UNKNOWN' ? 'MP4' : format,
         sourceKind: 'stream',
-        duration: saved?.duration,
-        codecHint: format,
+        duration: duration ?? saved?.duration,
+        codecHint: isBiliProxy ? 'B站 · MP4' : format,
         subtitles: subtitle ? [subtitle] : [],
         addedAt: Date.now(),
       };
       setLibrary((prev) => [item, ...prev.filter((i) => i.id !== key)]);
       selectVideo(item, true);
-      showToast(`已添加串流：${title}`);
+      showToast(isBiliProxy ? `正在播放 B 站视频：${title}` : `已添加串流：${title}`);
     },
     [progressMap, selectVideo, showToast]
   );
 
-  // Remove library item (never deletes the user's real file on disk!)
+  // Remove library item (supports deleting sample videos too; never deletes user's real file on disk!)
   const handleRemoveItem = useCallback(
     async (item: VideoItem) => {
+      if (item.sourceKind === 'sample') {
+        setDeletedSampleIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
+      }
       if (cachedIds.has(item.id)) {
         await deleteCachedRecord(item.id);
         setCachedIds((prev) => {
@@ -1249,10 +1516,31 @@ export default function App() {
         }
         return next;
       });
-      showToast(`已从列表移除：${item.title}`);
+      showToast(
+        item.sourceKind === 'sample'
+          ? `已删除示例视频：${item.title}（可在媒体库恢复）`
+          : `已从列表移除：${item.title}`
+      );
     },
     [activeId, cachedIds, refreshStorageUsage, showToast]
   );
+
+  const handleRestoreSamples = useCallback(() => {
+    setDeletedSampleIds([]);
+    setLibrary((prev) => {
+      const existing = new Set(prev.map((i) => i.id));
+      const missing = SAMPLE_VIDEOS.filter((s) => !existing.has(s.id)).map((s) => ({
+        ...s,
+        progressKey: s.id,
+      }));
+      const merged = [...prev, ...missing];
+      if (!activeId && merged.length > 0) {
+        setActiveId(merged[0].id);
+      }
+      return merged;
+    });
+    showToast('已恢复示例视频');
+  }, [activeId, showToast]);
 
   // Whole-window drag & drop (Web HTML5 + Tauri native disk paths)
   useEffect(() => {
@@ -1331,15 +1619,23 @@ export default function App() {
   );
 
   const cycleLoopMode = () => {
-    setPrefs((prev) => ({
-      ...prev,
-      loopMode: prev.loopMode === 'none' ? 'all' : prev.loopMode === 'all' ? 'one' : 'none',
-    }));
+    setPrefs((prev) => {
+      const next =
+        prev.loopMode === 'none'
+          ? 'all'
+          : prev.loopMode === 'all'
+            ? 'one'
+            : prev.loopMode === 'one'
+              ? 'pause'
+              : 'none';
+      return {...prev, loopMode: next};
+    });
   };
 
   const navItems: {id: AppSection; label: string; icon: React.ReactNode}[] = [
     {id: 'cinema', label: '影院', icon: <Play className="w-4 h-4" />},
     {id: 'library', label: '媒体库', icon: <Film className="w-4 h-4" />},
+    {id: 'records', label: '记录', icon: <Bookmark className="w-4 h-4" />},
     {id: 'offline', label: '离线缓存', icon: <HardDrive className="w-4 h-4" />},
     {id: 'formats', label: '格式支持', icon: <Info className="w-4 h-4" />},
   ];
@@ -1347,17 +1643,25 @@ export default function App() {
   const isCinemaVisible = section === 'cinema';
   const activeCached = activeItem ? cachedIds.has(activeItem.id) : false;
 
+  const isPaperTheme = prefs.theme === 'paper';
+  const toggleTheme = useCallback(() => {
+    setPrefs((prev) => ({
+      ...prev,
+      theme: prev.theme === 'paper' ? 'dark' : 'paper',
+    }));
+  }, []);
+
   return (
-    <div className="min-h-screen bg-[#0A0B0D] text-[#F1F2F4] flex flex-col">
-      {/* Top Bar Contract: [Brand title, one line] — [4 nav links] — [1 primary action] */}
+    <div className="theme-shell min-h-screen bg-[#0A0B0D] text-[#F1F2F4] flex flex-col">
+      {/* Top Bar Contract: [Brand wordmark, one line] — [5 nav links] — [theme switch + 1 primary action] */}
       <header className="sticky top-0 z-30 h-14 border-b border-white/8 bg-[#0A0B0D]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-full max-w-[1480px] items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
+        <div className="mx-auto flex h-full max-w-[1480px] items-center justify-between gap-6 px-4 sm:px-6 lg:px-8">
           <button
             type="button"
             onClick={() => setSection('cinema')}
-            className="font-display text-lg font-semibold tracking-tight text-[#F1F2F4] whitespace-nowrap shrink-0 cursor-pointer"
+            className="font-brand text-[21px] font-semibold text-[#F1F2F4] whitespace-nowrap shrink-0 cursor-pointer"
           >
-            净影
+            映月
           </button>
 
           <nav className="hidden md:flex items-center gap-7 text-sm">
@@ -1380,11 +1684,31 @@ export default function App() {
             ))}
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={isPaperTheme ? '切换为暗夜黑主题' : '切换为暖纸白主题'}
+              title={isPaperTheme ? '切换为暗夜黑' : '切换为暖纸白'}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 text-xs font-medium text-[#D1D5DB] hover:bg-white/8 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isPaperTheme ? (
+                <>
+                  <Moon className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+                  <span className="hidden sm:inline">暗夜黑</span>
+                </>
+              ) : (
+                <>
+                  <Sun className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+                  <span className="hidden sm:inline">暖纸白</span>
+                </>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={() => setAddModalOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#E5A93C] px-3.5 py-1.5 text-xs font-semibold text-[#0A0B0D] hover:bg-[#F0B951] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#E5A93C] px-3.5 text-xs font-semibold text-[#0A0B0D] hover:bg-[#F0B951] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
               <span>导入视频</span>
@@ -1453,11 +1777,16 @@ export default function App() {
                 playlistOpen={prefs.playlistOpen}
                 onTogglePlaylist={handleTogglePlaylist}
                 savedResumeTime={activeSavedProgress?.position ?? 0}
+                markers={activeMarkers}
+                pendingRangeStart={pendingRangeStart}
+                activeLoopRange={activeLoopRange}
+                onAddPointMarker={handleAddPointMarkerQuick}
+                onClearLoopRange={handleClearLoopRange}
               />
 
               {/* Clean Now-Playing Metadata & Quiet Utility Strip */}
               {activeItem && (
-                <div className="mt-4 flex flex-col gap-4 border-b border-white/8 pb-6 xl:flex-row xl:items-start xl:justify-between">
+                <div className="mt-4 flex flex-col gap-3.5 border-b border-white/8 pb-5">
                   <div className="min-w-0">
                     <h1 className="font-display text-lg font-semibold tracking-tight text-[#F1F2F4] sm:text-xl text-balance">
                       {activeItem.title}
@@ -1502,6 +1831,46 @@ export default function App() {
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
                       type="button"
+                      onClick={() => handleAddPointMarker()}
+                      title="快捷键 B"
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-white/8 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Flag className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+                      <span>记时间点</span>
+                    </button>
+
+                    <div className="inline-flex items-center">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleRangeMarker()}
+                        className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          pendingRangeStart !== null
+                            ? 'border-[#E5A93C]/60 bg-[#E5A93C]/12 text-[#E5A93C] rounded-r-none border-r-0'
+                            : 'border-white/10 bg-white/[0.03] text-[#E5E7EB] hover:bg-white/8 hover:text-white'
+                        }`}
+                      >
+                        <Bookmark className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span className={pendingRangeStart !== null ? 'font-mono-num' : ''}>
+                          {pendingRangeStart !== null
+                            ? `设终点 (${formatTime(pendingRangeStart)}→)`
+                            : '记时间段'}
+                        </span>
+                      </button>
+                      {pendingRangeStart !== null && (
+                        <button
+                          type="button"
+                          onClick={() => setPendingRangeStart(null)}
+                          aria-label="取消起点"
+                          title="取消起点"
+                          className="inline-flex h-9 w-8 items-center justify-center rounded-r-lg border border-[#E5A93C]/60 bg-[#E5A93C]/12 text-[#E5A93C] hover:bg-[#E5A93C]/25 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
                       onClick={() => setSubtitlePanelOpen(true)}
                       className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-white/8 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
@@ -1520,6 +1889,20 @@ export default function App() {
                     >
                       <Headphones className="w-3.5 h-3.5" aria-hidden="true" />
                       <span>{audioOnlyMode ? '恢复画面' : '后台听音'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExtractTargetItem(activeItem);
+                        setExtractInitialRange(null);
+                        setExtractModalOpen(true);
+                      }}
+                      title="提取视频中的音频轨"
+                      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-white/8 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <AudioLines className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+                      <span>提取音频</span>
                     </button>
 
                     {!isStreamOnlyFormat(activeItem.format) && !activeItem.localPath && !activeItem.needsRebind && (
@@ -1563,16 +1946,24 @@ export default function App() {
                     <button
                       type="button"
                       onClick={cycleLoopMode}
-                      title="切换循环播放模式"
+                      title="切换播放模式（顺序播放 / 列表循环 / 单曲循环 / 播完暂停）"
                       className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 text-xs font-medium text-[#D1D5DB] hover:bg-white/8 hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       {prefs.loopMode === 'one' ? (
                         <Repeat1 className="w-3.5 h-3.5 text-[#E5A93C]" />
+                      ) : prefs.loopMode === 'pause' ? (
+                        <Pause className="w-3.5 h-3.5 text-[#E5A93C]" />
                       ) : (
                         <Repeat className={`w-3.5 h-3.5 ${prefs.loopMode === 'all' ? 'text-[#E5A93C]' : ''}`} />
                       )}
                       <span>
-                        {prefs.loopMode === 'one' ? '单曲循环' : prefs.loopMode === 'all' ? '列表循环' : '顺序播放'}
+                        {prefs.loopMode === 'one'
+                          ? '单曲循环'
+                          : prefs.loopMode === 'all'
+                            ? '列表循环'
+                            : prefs.loopMode === 'pause'
+                              ? '播完暂停'
+                              : '顺序播放'}
                       </span>
                     </button>
 
@@ -1593,18 +1984,30 @@ export default function App() {
               )}
             </div>
 
-            {/* Right-Side Collapsible Playlist Sidebar */}
+            {/* Right-Side Collapsible Playlist & Markers Sidebar */}
             {prefs.playlistOpen && (
               <PlaylistSidebar
                 items={library}
                 activeId={activeId}
                 progressMap={progressMap}
                 cachedIds={cachedIds}
+                markers={activeMarkers}
+                currentTime={currentTime}
+                pendingRangeStart={pendingRangeStart}
+                deletedSampleCount={deletedSampleIds.length}
+                onRestoreSamples={handleRestoreSamples}
                 onSelectVideo={(item) => selectVideo(item, true)}
                 onRemoveItem={handleRemoveItem}
                 onOpenAddModal={() => setAddModalOpen(true)}
                 onCollapse={handleTogglePlaylist}
                 onDropFiles={handleDirectDropFiles}
+                onAddPointMarker={handleAddPointMarker}
+                onToggleRangeMarker={handleToggleRangeMarker}
+                onCancelPendingRange={handleCancelPendingRange}
+                onJumpToMarker={handleJumpToMarker}
+                onUpdateMarker={handleUpdateMarker}
+                onDeleteMarker={handleDeleteMarker}
+                onOpenRecordsView={handleOpenRecordsView}
               />
             )}
           </div>
@@ -1619,7 +2022,7 @@ export default function App() {
                   媒体库
                 </h1>
                 <p className="mt-1.5 text-sm text-[#9CA3AF]">
-                  导入本地视频时仅记录地址与播放进度，不复制原文件；也可随时拖入窗口播放。
+                  导入本地视频时仅记录地址、封面与播放进度，不复制原文件；示例视频也可随时删除或恢复。
                 </p>
               </div>
               <button
@@ -1637,12 +2040,41 @@ export default function App() {
               cachedIds={cachedIds}
               cacheProgressMap={cacheProgressMap}
               positions={positions}
+              cardWidth={prefs.libraryCardWidth ?? 280}
+              onChangeCardWidth={handleChangeCardWidth}
+              deletedSampleCount={deletedSampleIds.length}
+              onRestoreSamples={handleRestoreSamples}
               onSelectVideo={(item) => selectVideo(item, true)}
               onCacheToggle={handleCacheToggle}
               onRemoveItem={handleRemoveItem}
               onOpenAddModal={() => setAddModalOpen(true)}
             />
           </div>
+        )}
+
+        {/* Dedicated Records / Markers View */}
+        {section === 'records' && (
+          <MarkersView
+            markers={markers}
+            activeVideoKey={activeVideoKey}
+            activeVideoTitle={activeItem?.title ?? null}
+            library={library}
+            onJumpToMarker={handleJumpToMarker}
+            onUpdateMarker={handleUpdateMarker}
+            onDeleteMarker={handleDeleteMarker}
+            onClearMarkers={handleClearMarkers}
+            onQuickAddPoint={() => handleAddPointMarker()}
+            onExtractRangeAudio={(marker) => {
+              const target = library.find(
+                (i) => (i.progressKey || i.id) === marker.videoKey || i.id === marker.videoKey
+              );
+              if (!target || marker.endTime === undefined) return;
+              setExtractTargetItem(target);
+              setExtractInitialRange({start: marker.startTime, end: marker.endTime, label: marker.label});
+              setExtractModalOpen(true);
+            }}
+            onNotify={showToast}
+          />
         )}
 
         {/* Dedicated Offline Cache View */}
@@ -1665,7 +2097,7 @@ export default function App() {
       {/* Quiet footer */}
       <footer className="hidden md:block border-t border-white/6 py-5">
         <div className="mx-auto flex max-w-[1480px] items-center justify-between gap-4 px-8 text-xs text-[#6B7280]">
-          <span>净影 · 纯净无广告本地与串流视频播放器</span>
+          <span>映月 · 纯净无广告本地与串流视频播放器</span>
           <span>支持直接拖入视频与字幕 · 仅记录位置与播放进度</span>
         </div>
       </footer>
@@ -1725,7 +2157,7 @@ export default function App() {
 
       {/* Mobile Bottom Tab Bar */}
       <nav
-        className="fixed inset-x-0 bottom-0 z-40 grid h-14 grid-cols-4 border-t border-white/8 bg-[#0A0B0D]/95 backdrop-blur-md md:hidden pb-safe"
+        className="fixed inset-x-0 bottom-0 z-40 grid h-14 grid-cols-5 border-t border-white/8 bg-[#0A0B0D]/95 backdrop-blur-md md:hidden pb-safe"
         aria-label="主导航"
       >
         {navItems.map((nav) => (
@@ -1811,6 +2243,22 @@ export default function App() {
         onAddLocalFiles={handleAddLocalFiles}
         onAddLocalPaths={handleAddLocalPaths}
         onAddStreamUrl={handleAddStreamUrl}
+        onNotify={showToast}
+      />
+
+      <ExtractAudioModal
+        open={extractModalOpen}
+        item={extractTargetItem}
+        resolvedSrc={extractTargetItem?.id === activeItem?.id ? resolvedSrc : extractTargetItem?.src || null}
+        localFile={extractTargetItem ? localFilesRef.current.get(extractTargetItem.id) || null : null}
+        duration={
+          extractTargetItem?.id === activeItem?.id && duration > 0
+            ? duration
+            : extractTargetItem?.duration || 0
+        }
+        initialRange={extractInitialRange}
+        onClose={() => setExtractModalOpen(false)}
+        onNotify={showToast}
       />
     </div>
   );

@@ -3,8 +3,9 @@
 
 @layer base {
   :root {
-    --font-display: 'Plus Jakarta Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
-    --font-body: 'DM Sans', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+    --font-brand: 'Noto Serif SC', 'Cormorant Garamond', 'Songti SC', 'STSong', serif;
+    --font-display: 'Noto Serif SC', 'Cormorant Garamond', 'PingFang SC', 'Microsoft YaHei', serif;
+    --font-body: 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
     --canvas: #0A0B0D;
@@ -18,21 +19,44 @@
     --accent-hover: #F0B951;
   }
 
+  html[data-theme="paper"] {
+    --canvas: #F5F0E6;
+    --surface: #FCF9F2;
+    --surface-raised: #ECE4D5;
+    --border-subtle: rgba(58, 45, 28, 0.12);
+    --text-primary: #221D17;
+    --text-secondary: #5A4F42;
+    --text-muted: #7B6F5F;
+    --accent: #A96B14;
+    --accent-hover: #8F580E;
+    color-scheme: light;
+  }
+
   html {
     font-family: var(--font-body);
     background-color: var(--canvas);
     color: var(--text-primary);
     color-scheme: dark;
     scroll-behavior: smooth;
+    transition: background-color 220ms ease, color 220ms ease;
   }
 
   body {
+    background-color: var(--canvas);
+    color: var(--text-primary);
     overflow-x: hidden;
-    letter-spacing: 0.008em;
+    letter-spacing: 0.012em;
+    transition: background-color 220ms ease, color 220ms ease;
   }
 
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
+    letter-spacing: 0.01em;
+  }
+
+  .font-brand {
+    font-family: var(--font-brand);
+    letter-spacing: 0.14em;
   }
 
   .font-mono-num {
@@ -52,7 +76,7 @@ input[type='range'].cinema-slider {
 input[type='range'].cinema-slider::-webkit-slider-runnable-track {
   height: 4px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.18);
 }
 
 input[type='range'].cinema-slider::-webkit-slider-thumb {
@@ -75,7 +99,7 @@ input[type='range'].cinema-slider:focus-visible::-webkit-slider-thumb {
 input[type='range'].cinema-slider::-moz-range-track {
   height: 4px;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.18);
 }
 
 input[type='range'].cinema-slider::-moz-range-thumb {
@@ -84,6 +108,25 @@ input[type='range'].cinema-slider::-moz-range-thumb {
   border-radius: 9999px;
   background: #F1F2F4;
   border: 2px solid #E5A93C;
+}
+
+/* Warm Paper theme sliders (keep dark inside .cinema-stage) */
+html[data-theme="paper"] input[type='range'].cinema-slider:not(.cinema-stage input)::-webkit-slider-runnable-track {
+  background: rgba(58, 45, 28, 0.18);
+}
+
+html[data-theme="paper"] input[type='range'].cinema-slider:not(.cinema-stage input)::-webkit-slider-thumb {
+  background: #FCF9F2;
+  border-color: #B67418;
+}
+
+html[data-theme="paper"] input[type='range'].cinema-slider:not(.cinema-stage input)::-moz-range-track {
+  background: rgba(58, 45, 28, 0.18);
+}
+
+html[data-theme="paper"] input[type='range'].cinema-slider:not(.cinema-stage input)::-moz-range-thumb {
+  background: #FCF9F2;
+  border-color: #B67418;
 }
 
 /* Clean custom scrollbars for playlist & subtitle drawers */
@@ -105,9 +148,293 @@ input[type='range'].cinema-slider::-moz-range-thumb {
   background: rgba(255, 255, 255, 0.22);
 }
 
+html[data-theme="paper"] .subtle-scroll::-webkit-scrollbar-thumb {
+  background: rgba(58, 45, 28, 0.16);
+}
+
+html[data-theme="paper"] .subtle-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(58, 45, 28, 0.28);
+}
+
 /* Safe area padding for iOS PWA */
 .pb-safe {
   padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+/*
+ * Warm Paper White (暖纸白) semantic theme overrides
+ * Scoped cleanly to keep .cinema-stage (video player & overlays) dark cinema high-contrast.
+ */
+html[data-theme="paper"],
+html[data-theme="paper"] body,
+html[data-theme="paper"] .theme-shell,
+html[data-theme="paper"] .theme-shell.bg-\[\#0A0B0D\] {
+  background-color: #F5F0E6 !important;
+  color: #221D17 !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#0A0B0D\] {
+  background-color: #EFE8DA !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#0A0B0D\]\/82 {
+  background-color: rgba(245, 240, 230, 0.88) !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#0A0B0D\]\/90 {
+  background-color: rgba(245, 240, 230, 0.92) !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#0A0B0D\]\/95 {
+  background-color: rgba(245, 240, 230, 0.96) !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#111317\],
+html[data-theme="paper"] .theme-shell .bg-\[\#121418\],
+html[data-theme="paper"] .theme-shell .bg-\[\#14171D\],
+html[data-theme="paper"] .theme-shell .bg-\[\#181B21\]\/95 {
+  background-color: #FCF9F2 !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#121418\]\/90,
+html[data-theme="paper"] .theme-shell .bg-\[\#121418\]\/95 {
+  background-color: rgba(252, 249, 242, 0.96) !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#181B21\]\/95 {
+  background-color: rgba(252, 249, 242, 0.97) !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#0D0F13\],
+html[data-theme="paper"] .theme-shell .bg-\[\#151820\],
+html[data-theme="paper"] .theme-shell .bg-\[\#161920\],
+html[data-theme="paper"] .theme-shell .bg-\[\#181B22\],
+html[data-theme="paper"] .theme-shell .bg-\[\#1A1D24\] {
+  background-color: #EAE2D3 !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#1E222A\],
+html[data-theme="paper"] .theme-shell .bg-\[\#22262E\] {
+  background-color: #FCF9F2 !important;
+  box-shadow: 0 1px 2px rgba(48, 36, 20, 0.08);
+}
+
+/* Soft warm scrim for modal backdrops (outside .cinema-stage) */
+html[data-theme="paper"] .theme-shell > .fixed.bg-black\/70,
+html[data-theme="paper"] .theme-shell > .fixed.bg-black\/60 {
+  background-color: rgba(38, 30, 20, 0.34) !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-white\/\[0\.02\],
+html[data-theme="paper"] .theme-shell .bg-white\/\[0\.025\],
+html[data-theme="paper"] .theme-shell .bg-white\/\[0\.03\],
+html[data-theme="paper"] .theme-shell .bg-white\/\[0\.04\] {
+  background-color: rgba(58, 45, 28, 0.045) !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-white\/6,
+html[data-theme="paper"] .theme-shell .bg-white\/\[0\.07\],
+html[data-theme="paper"] .theme-shell .bg-white\/8,
+html[data-theme="paper"] .theme-shell .bg-white\/10,
+html[data-theme="paper"] .theme-shell .bg-white\/12,
+html[data-theme="paper"] .theme-shell .bg-white\/14,
+html[data-theme="paper"] .theme-shell .bg-white\/16,
+html[data-theme="paper"] .theme-shell .bg-white\/20 {
+  background-color: rgba(58, 45, 28, 0.09) !important;
+}
+
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/\[0\.025\]:hover,
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/\[0\.03\]:hover,
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/\[0\.04\]:hover,
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/6:hover,
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/8:hover,
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/10:hover,
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/12:hover,
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/14:hover,
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/16:hover,
+html[data-theme="paper"] .theme-shell .hover\:bg-white\/20:hover {
+  background-color: rgba(58, 45, 28, 0.09) !important;
+}
+
+/* Warm sepia borders & dividers */
+html[data-theme="paper"] .theme-shell .border-white\/6,
+html[data-theme="paper"] .theme-shell .border-white\/8,
+html[data-theme="paper"] .theme-shell .border-white\/10,
+html[data-theme="paper"] .theme-shell .border-white\/12,
+html[data-theme="paper"] .theme-shell .border-white\/14,
+html[data-theme="paper"] .theme-shell .border-white\/18,
+html[data-theme="paper"] .theme-shell .border-white\/20 {
+  border-color: rgba(58, 45, 28, 0.13) !important;
+}
+
+html[data-theme="paper"] .theme-shell .divide-white\/6 > :not(:first-child) {
+  border-color: rgba(58, 45, 28, 0.09) !important;
+}
+
+/* Warm ink typography */
+html[data-theme="paper"] .theme-shell .text-\[\#F1F2F4\],
+html[data-theme="paper"] .theme-shell .text-\[\#F9FAFB\],
+html[data-theme="paper"] .theme-shell .text-\[\#E5E7EB\] {
+  color: #221D17 !important;
+}
+
+html[data-theme="paper"] .theme-shell .text-\[\#D1D5DB\],
+html[data-theme="paper"] .theme-shell .text-\[\#B4BAC5\],
+html[data-theme="paper"] .theme-shell .text-\[\#9CA3AF\],
+html[data-theme="paper"] .theme-shell .text-\[\#8C93A0\] {
+  color: #5A4F42 !important;
+}
+
+html[data-theme="paper"] .theme-shell .text-\[\#6B7280\],
+html[data-theme="paper"] .theme-shell .text-\[\#4B5563\] {
+  color: #7D7161 !important;
+}
+
+html[data-theme="paper"] .theme-shell .hover\:text-white:hover,
+html[data-theme="paper"] .theme-shell .hover\:text-\[\#F1F2F4\]:hover,
+html[data-theme="paper"] .theme-shell .group:hover .group-hover\:text-white {
+  color: #16120D !important;
+}
+
+html[data-theme="paper"] .theme-shell .placeholder\:text-\[\#6B7280\]::placeholder,
+html[data-theme="paper"] .theme-shell .placeholder\:text-\[\#4B5563\]::placeholder {
+  color: #938775 !important;
+}
+
+/* Refined antique amber accent on warm paper */
+html[data-theme="paper"] .theme-shell .text-\[\#E5A93C\],
+html[data-theme="paper"] .theme-shell .text-\[\#E5A93C\]\/90 {
+  color: #9B610E !important;
+}
+
+html[data-theme="paper"] .theme-shell .bg-\[\#E5A93C\] {
+  background-color: #C98520 !important;
+  color: #FFFCF6 !important;
+}
+
+html[data-theme="paper"] .theme-shell .hover\:bg-\[\#F0B951\]:hover {
+  background-color: #B47417 !important;
+}
+
+html[data-theme="paper"] .theme-shell .text-emerald-400 {
+  color: #157347 !important;
+}
+
+html[data-theme="paper"] .theme-shell .text-amber-300,
+html[data-theme="paper"] .theme-shell .text-amber-200 {
+  color: #925809 !important;
+}
+
+html[data-theme="paper"] .theme-shell .text-rose-400,
+html[data-theme="paper"] .theme-shell .text-rose-300 {
+  color: #B42318 !important;
+}
+
+/* Restore crisp dark cinema look inside the video player stage even in warm paper mode */
+html[data-theme="paper"] .theme-shell .cinema-stage {
+  background-color: #000000 !important;
+  border-color: rgba(58, 45, 28, 0.16) !important;
+  box-shadow: 0 18px 42px -18px rgba(48, 36, 20, 0.28);
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .text-\[\#F1F2F4\],
+html[data-theme="paper"] .theme-shell .cinema-stage .text-\[\#F9FAFB\],
+html[data-theme="paper"] .theme-shell .cinema-stage .text-\[\#E5E7EB\] {
+  color: #F1F2F4 !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .text-\[\#D1D5DB\],
+html[data-theme="paper"] .theme-shell .cinema-stage .text-\[\#9CA3AF\] {
+  color: #D1D5DB !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .text-\[\#6B7280\] {
+  color: #9CA3AF !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .text-\[\#E5A93C\] {
+  color: #F0B951 !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-\[\#0A0B0D\]\/92 {
+  background-color: rgba(10, 11, 13, 0.92) !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-\[\#0A0B0D\]\/80 {
+  background-color: rgba(10, 11, 13, 0.8) !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-\[\#121418\],
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-\[\#14171D\]\/95 {
+  background-color: rgba(18, 20, 24, 0.94) !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-\[\#0D0F13\] {
+  background-color: #0D0F13 !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-\[\#15181F\] {
+  background-color: #15181F !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-white\/22 {
+  background-color: rgba(255, 255, 255, 0.22) !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-white\/32 {
+  background-color: rgba(255, 255, 255, 0.32) !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .border-white\/8,
+html[data-theme="paper"] .theme-shell .cinema-stage .border-white\/10,
+html[data-theme="paper"] .theme-shell .cinema-stage .border-white\/12,
+html[data-theme="paper"] .theme-shell .cinema-stage .border-white\/14,
+html[data-theme="paper"] .theme-shell .cinema-stage .border-white\/15 {
+  border-color: rgba(255, 255, 255, 0.14) !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .hover\:bg-white\/10:hover,
+html[data-theme="paper"] .theme-shell .cinema-stage .hover\:bg-white\/12:hover,
+html[data-theme="paper"] .theme-shell .cinema-stage .hover\:bg-white\/8:hover {
+  background-color: rgba(255, 255, 255, 0.14) !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-\[\#E5A93C\] {
+  background-color: #E5A93C !important;
+  color: #0A0B0D !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .bg-white\/\[0\.04\] {
+  background-color: rgba(255, 255, 255, 0.08) !important;
+}
+
+html[data-theme="paper"] .theme-shell .cinema-stage .hover\:text-white:hover {
+  color: #FFFFFF !important;
+}
+
+/* Soft warm card shadow on thumbnails & dialogs in paper mode */
+html[data-theme="paper"] .theme-shell aside,
+html[data-theme="paper"] .theme-shell [role="dialog"] > div {
+  box-shadow: 0 12px 32px -12px rgba(48, 36, 20, 0.14);
+}
+
+/* Keep thumbnails / play badges over images high-contrast in paper mode */
+html[data-theme="paper"] .theme-shell .media-overlay-dark {
+  color: #F5F1EA !important;
+}
+
+html[data-theme="paper"] .theme-shell .media-overlay-dark .text-\[\#E5A93C\] {
+  color: #F0B951 !important;
+}
+
+html[data-theme="paper"] .theme-shell .media-thumb-play {
+  background-color: rgba(16, 14, 12, 0.7) !important;
+  color: #F9F6F0 !important;
+}
+
+html[data-theme="paper"] .theme-shell .media-thumb-play-active {
+  background-color: #D4912A !important;
+  color: #FFFCF6 !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

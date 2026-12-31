@@ -39,7 +39,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({variant = 'su
             className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
             role="dialog"
             aria-modal="true"
-            aria-label="在 iPhone 或 iPad 上安装净影"
+            aria-label="在 iPhone 或 iPad 上安装映月"
             onClick={() => setShowIOSGuide(false)}
           >
             <div

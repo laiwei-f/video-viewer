@@ -1,15 +1,66 @@
-import React, {useRef, useState} from 'react';
-import {FileVideo, Link2, Subtitles, Upload, X} from 'lucide-react';
+import React, {useEffect, useRef, useState} from 'react';
+import {
+  CheckCircle2,
+  Copy,
+  Download,
+  FileVideo,
+  FolderOpen,
+  Link2,
+  Loader2,
+  Play,
+  RefreshCw,
+  Subtitles,
+  Tv,
+  Upload,
+  X,
+} from 'lucide-react';
 import type {SubtitleTrack} from '../types/media';
 import {pickLocalFilesWithHandles, supportsFileSystemAccess} from '../utils/fileHandleStore';
-import {detectVideoFormat, getDisplayTitleFromName} from '../utils/format';
+import {detectVideoFormat, formatBytes, formatTime, getDisplayTitleFromName} from '../utils/format';
 import {readSubtitleFile} from '../utils/subtitleParser';
 import {
+  type BilibiliDownloadProgress,
+  type BilibiliVideoInfo,
+  type ExternalToolStatus,
+  getBilibiliToolStatus,
   isTauriEnv,
+  listenBilibiliDownloadProgress,
+  openLocalFolder,
   openNativeSubtitleDialog,
   openNativeVideoDialog,
+  parseBilibiliVideo,
+  pickDirectoryDialog,
+  pickExecutableDialog,
   readLocalSubtitleFromPath,
+  startBilibiliDownload,
 } from '../utils/tauriBridge';
+
+const BILI_TOOLS_KEY = 'purereel_bili_tools_v1';
+const YT_DLP_RELEASE_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest';
+const FFMPEG_RELEASE_URL = 'https://www.gyan.dev/ffmpeg/builds/';
+
+interface BiliToolPrefs {
+  customYtDlp?: string;
+  customFfmpeg?: string;
+  downloadDir?: string;
+}
+
+function loadBiliPrefs(): BiliToolPrefs {
+  try {
+    const raw = localStorage.getItem(BILI_TOOLS_KEY);
+    return raw ? (JSON.parse(raw) as BiliToolPrefs) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveBiliPrefs(prefs: BiliToolPrefs) {
+  try {
+    localStorage.setItem(BILI_TOOLS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore
+  }
+}
 
 interface AddMediaModalProps {
   open: boolean;
@@ -21,7 +72,8 @@ interface AddMediaModalProps {
     handles?: Array<FileSystemFileHandle | undefined>
   ) => void;
   onAddLocalPaths: (paths: string[], subtitle?: SubtitleTrack) => void;
-  onAddStreamUrl: (url: string, title: string, subtitle?: SubtitleTrack) => void;
+  onAddStreamUrl: (url: string, title: string, subtitle?: SubtitleTrack, poster?: string, duration?: number) => void;
+  onNotify?: (msg: string) => void;
 }
 
 export const AddMediaModal: React.FC<AddMediaModalProps> = ({
@@ -30,17 +82,76 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   onAddLocalFiles,
   onAddLocalPaths,
   onAddStreamUrl,
+  onNotify,
 }) => {
-  const [tab, setTab] = useState<'local' | 'url'>('local');
+  const [tab, setTab] = useState<'local' | 'url' | 'bilibili'>('local');
   const [streamUrl, setStreamUrl] = useState('');
   const [streamTitle, setStreamTitle] = useState('');
   const [autoCache, setAutoCache] = useState(false); // Zero-copy by default!
   const [attachedSub, setAttachedSub] = useState<SubtitleTrack | undefined>();
   const [formError, setFormError] = useState<string | null>(null);
 
+  // Bilibili desktop state
+  const [biliPrefs, setBiliPrefs] = useState<BiliToolPrefs>(loadBiliPrefs);
+  const [toolStatus, setToolStatus] = useState<ExternalToolStatus | null>(null);
+  const [checkingTools, setCheckingTools] = useState(false);
+  const [biliInput, setBiliInput] = useState('');
+  const [parsingBili, setParsingBili] = useState(false);
+  const [biliInfo, setBiliInfo] = useState<BilibiliVideoInfo | null>(null);
+  const [selectedFormatId, setSelectedFormatId] = useState('');
+  const [dlProgress, setDlProgress] = useState<BilibiliDownloadProgress | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const subInputRef = useRef<HTMLInputElement>(null);
   const isTauri = isTauriEnv();
+
+  const refreshToolStatus = async (override?: BiliToolPrefs) => {
+    if (!isTauri) return;
+    setCheckingTools(true);
+    const cfg = override ?? biliPrefs;
+    try {
+      const status = await getBilibiliToolStatus(cfg.customYtDlp, cfg.customFfmpeg);
+      setToolStatus(status);
+    } catch {
+      setToolStatus(null);
+    } finally {
+      setCheckingTools(false);
+    }
+  };
+
+  useEffect(() => {
+    if (open && tab === 'bilibili' && isTauri) {
+      refreshToolStatus();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, tab, isTauri]);
+
+  useEffect(() => {
+    if (!open || !isTauri) return;
+    let unlisten: (() => void) | undefined;
+    listenBilibiliDownloadProgress((prog) => {
+      if (activeTaskIdRef.current && prog.taskId !== activeTaskIdRef.current) return;
+      setDlProgress(prog);
+      if (prog.status === 'done') {
+        activeTaskIdRef.current = null;
+        if (prog.filePath) {
+          onAddLocalPaths([prog.filePath], attachedSub);
+          onNotify?.('B 站视频已下载并加入播放列表');
+        } else {
+          onNotify?.('B 站视频下载完成');
+        }
+      } else if (prog.status === 'error') {
+        activeTaskIdRef.current = null;
+        setFormError(prog.message || '下载失败');
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [open, isTauri, attachedSub, onAddLocalPaths, onNotify]);
 
   if (!open) return null;
 
@@ -53,7 +164,6 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   };
 
   const handleOpenLocalPicker = async () => {
-    // 1. Inside Windows EXE (Tauri v2): native OS dialog returns real disk paths (zero-copy)
     if (isTauri) {
       try {
         const paths = await openNativeVideoDialog();
@@ -67,7 +177,6 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
       return;
     }
 
-    // 2. Desktop Chromium: File System Access API stores lightweight FileHandle (zero-copy)
     if (supportsFileSystemAccess()) {
       try {
         const entries = await pickLocalFilesWithHandles();
@@ -83,11 +192,9 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
         return;
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        // Fallback to standard file input below if blocked (e.g. iframe policy)
       }
     }
 
-    // 3. Fallback standard file input
     fileInputRef.current?.click();
   };
 
@@ -151,7 +258,113 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
     resetAndClose();
   };
 
+  const handlePickTool = async (kind: 'yt-dlp' | 'ffmpeg') => {
+    const selected = await pickExecutableDialog(
+      kind === 'yt-dlp' ? '选择 yt-dlp.exe' : '选择 ffmpeg.exe'
+    );
+    if (!selected) return;
+    const next: BiliToolPrefs = {
+      ...biliPrefs,
+      ...(kind === 'yt-dlp' ? {customYtDlp: selected} : {customFfmpeg: selected}),
+    };
+    setBiliPrefs(next);
+    saveBiliPrefs(next);
+    setFormError(null);
+    refreshToolStatus(next);
+  };
+
+  const handlePickDownloadDir = async () => {
+    const dir = await pickDirectoryDialog('选择 B 站视频下载保存目录');
+    if (!dir) return;
+    const next: BiliToolPrefs = {...biliPrefs, downloadDir: dir};
+    setBiliPrefs(next);
+    saveBiliPrefs(next);
+  };
+
+  const handleCopyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify?.(`已复制 ${label}`);
+    } catch {
+      onNotify?.(`复制失败：${text}`);
+    }
+  };
+
+  const handleParseBili = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!biliInput.trim()) {
+      setFormError('请先粘贴 B 站视频链接或 BV 号');
+      return;
+    }
+    setFormError(null);
+    setBiliInfo(null);
+    setDlProgress(null);
+    setParsingBili(true);
+    try {
+      const info = await parseBilibiliVideo(
+        biliInput.trim(),
+        biliPrefs.customYtDlp,
+        biliPrefs.customFfmpeg
+      );
+      setBiliInfo(info);
+      setSelectedFormatId(info.formats[0]?.formatId || '');
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setParsingBili(false);
+    }
+  };
+
+  const handlePlayBili = () => {
+    if (!biliInfo?.streamUrl) {
+      setFormError('未拿到可直接播放的直链流，请直接点击「下载到本地」后观看');
+      return;
+    }
+    onAddStreamUrl(
+      biliInfo.streamUrl,
+      biliInfo.title,
+      attachedSub,
+      biliInfo.coverUrl,
+      biliInfo.duration
+    );
+    onNotify?.(`正在播放 B 站视频：${biliInfo.title}`);
+    resetAndClose();
+  };
+
+  const handleDownloadBili = async () => {
+    if (!biliInfo) return;
+    setFormError(null);
+    const taskId = `bili-${Date.now()}`;
+    activeTaskIdRef.current = taskId;
+    setDlProgress({
+      taskId,
+      status: 'starting',
+      percent: 0,
+      message: '正在准备下载…',
+    });
+    try {
+      await startBilibiliDownload({
+        taskId,
+        input: biliInfo.inputUrl,
+        formatId: selectedFormatId || undefined,
+        outputDir: biliPrefs.downloadDir || toolStatus?.defaultDownloadDir,
+        customYtDlp: biliPrefs.customYtDlp,
+        customFfmpeg: biliPrefs.customFfmpeg,
+      });
+    } catch (err) {
+      activeTaskIdRef.current = null;
+      setDlProgress(null);
+      setFormError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const detectedFormat = streamUrl.trim() ? detectVideoFormat(streamUrl.trim()) : null;
+  const activeDownloadDir = biliPrefs.downloadDir || toolStatus?.defaultDownloadDir || '';
+  const isDownloading =
+    dlProgress !== null &&
+    (dlProgress.status === 'starting' ||
+      dlProgress.status === 'downloading' ||
+      dlProgress.status === 'merging');
 
   return (
     <div
@@ -162,7 +375,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
       onClick={resetAndClose}
     >
       <div
-        className="w-full max-w-lg rounded-2xl bg-[#121418] border border-white/10 p-6 shadow-2xl"
+        className="w-full max-w-xl rounded-2xl bg-[#121418] border border-white/10 p-6 shadow-2xl max-h-[90vh] overflow-y-auto subtle-scroll"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-4">
@@ -177,14 +390,14 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
           </button>
         </div>
 
-        <div className="mt-5 grid grid-cols-2 gap-1 rounded-xl bg-[#0A0B0D] p-1 border border-white/6">
+        <div className="mt-5 grid grid-cols-3 gap-1 rounded-xl bg-[#0A0B0D] p-1 border border-white/6">
           <button
             type="button"
             onClick={() => {
               setTab('local');
               setFormError(null);
             }}
-            className={`inline-flex items-center justify-center gap-2 rounded-lg py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               tab === 'local' ? 'bg-[#1A1D24] text-[#F1F2F4]' : 'text-[#9CA3AF] hover:text-white'
             }`}
           >
@@ -197,12 +410,25 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
               setTab('url');
               setFormError(null);
             }}
-            className={`inline-flex items-center justify-center gap-2 rounded-lg py-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               tab === 'url' ? 'bg-[#1A1D24] text-[#F1F2F4]' : 'text-[#9CA3AF] hover:text-white'
             }`}
           >
             <Link2 className="w-4 h-4" aria-hidden="true" />
-            <span>网络串流链接</span>
+            <span>网络串流</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('bilibili');
+              setFormError(null);
+            }}
+            className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              tab === 'bilibili' ? 'bg-[#1A1D24] text-[#F1F2F4]' : 'text-[#9CA3AF] hover:text-white'
+            }`}
+          >
+            <Tv className="w-4 h-4" aria-hidden="true" />
+            <span>B站解析</span>
           </button>
         </div>
 
@@ -214,7 +440,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
           className="hidden"
         />
 
-        {tab === 'local' ? (
+        {tab === 'local' && (
           <div className="mt-5 space-y-4">
             <input
               ref={fileInputRef}
@@ -250,7 +476,9 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
               </label>
             )}
           </div>
-        ) : (
+        )}
+
+        {tab === 'url' && (
           <form onSubmit={handleUrlSubmit} className="mt-5 space-y-4">
             <div>
               <label htmlFor="stream-url" className="block text-xs font-medium text-[#9CA3AF] mb-1.5">
@@ -297,6 +525,284 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
           </form>
         )}
 
+        {tab === 'bilibili' && (
+          <div className="mt-5 space-y-4">
+            {!isTauri ? (
+              <div className="rounded-xl border border-white/8 bg-[#0A0B0D] p-5 space-y-2.5">
+                <p className="text-sm font-medium text-[#F1F2F4]">
+                  仅支持在 Windows 绿色桌面版（PureReel.exe）中使用
+                </p>
+                <p className="text-xs leading-relaxed text-[#9CA3AF]">
+                  网页版受浏览器跨域和防盗链限制无法直接解析 B 站视频。请在桌面版中将外置{' '}
+                  <span className="font-mono-num text-[#E5E7EB]">yt-dlp.exe</span>（可选搭配{' '}
+                  <span className="font-mono-num text-[#E5E7EB]">ffmpeg.exe</span> 用于高清合并）放在软件同目录或{' '}
+                  <span className="font-mono-num text-[#E5E7EB]">tools/</span> 文件夹中，即可粘贴公开 BV 号或链接直接播放与下载，主程序仍保持小巧体积。
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* External Tool Status (keeps EXE small) */}
+                <div className="rounded-xl border border-white/8 bg-[#0A0B0D] p-3.5 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-[#D1D5DB]">外置解析组件（不打包进 EXE）</span>
+                    <div className="flex items-center gap-1.5">
+                      {toolStatus?.appDir && (
+                        <button
+                          type="button"
+                          onClick={() => openLocalFolder(toolStatus.appDir)}
+                          className="inline-flex items-center gap-1 text-[#9CA3AF] hover:text-[#F1F2F4] cursor-pointer"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>打开软件目录</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => refreshToolStatus()}
+                        disabled={checkingTools}
+                        className="inline-flex items-center gap-1 text-[#9CA3AF] hover:text-[#E5A93C] cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${checkingTools ? 'animate-spin' : ''}`} aria-hidden="true" />
+                        <span>重检</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-2">
+                    <div className="min-w-0">
+                      <span className="text-[#8C93A0]">yt-dlp（必需）：</span>
+                      {toolStatus?.ytDlpPath ? (
+                        <span className="text-emerald-400">
+                          已就绪{toolStatus.ytDlpVersion ? ` (${toolStatus.ytDlpVersion})` : ''}
+                        </span>
+                      ) : (
+                        <span className="text-amber-300">未检测到</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!toolStatus?.ytDlpPath && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText(YT_DLP_RELEASE_URL, 'yt-dlp 下载地址')}
+                          className="inline-flex items-center gap-1 text-[#9CA3AF] hover:text-[#E5A93C] cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" aria-hidden="true" />
+                          <span>复制官网链接</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handlePickTool('yt-dlp')}
+                        className="text-[#E5A93C] hover:underline cursor-pointer"
+                      >
+                        {toolStatus?.ytDlpPath ? '更换' : '选择路径'}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="text-[#8C93A0]">ffmpeg（可选，合并高清）：</span>
+                      {toolStatus?.ffmpegPath ? (
+                        <span className="text-emerald-400">已就绪</span>
+                      ) : (
+                        <span className="text-[#6B7280]">未检测到（将仅下载直链 MP4）</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!toolStatus?.ffmpegPath && (
+                        <button
+                          type="button"
+                          onClick={() => handleCopyText(FFMPEG_RELEASE_URL, 'ffmpeg 下载地址')}
+                          className="inline-flex items-center gap-1 text-[#9CA3AF] hover:text-[#E5A93C] cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" aria-hidden="true" />
+                          <span>复制官网链接</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handlePickTool('ffmpeg')}
+                        className="text-[#9CA3AF] hover:text-[#F1F2F4] hover:underline cursor-pointer"
+                      >
+                        {toolStatus?.ffmpegPath ? '更换' : '选择路径'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Parse Form */}
+                <form onSubmit={handleParseBili} className="space-y-2.5">
+                  <label htmlFor="bili-input" className="block text-xs font-medium text-[#9CA3AF]">
+                    粘贴公开 B 站视频链接、b23.tv 短链或 BV / av 号
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="bili-input"
+                      type="text"
+                      value={biliInput}
+                      onChange={(e) => setBiliInput(e.target.value)}
+                      placeholder="例如 BV1xx411c7mD 或 https://www.bilibili.com/video/BV..."
+                      className="h-10 flex-1 rounded-xl bg-[#0A0B0D] border border-white/12 px-3.5 text-sm text-[#F1F2F4] placeholder:text-[#4B5563] focus:outline-none focus:border-[#E5A93C]/70"
+                    />
+                    <button
+                      type="submit"
+                      disabled={parsingBili || !toolStatus?.ytDlpPath}
+                      className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-[#E5A93C] px-4 text-xs font-semibold text-[#0A0B0D] hover:bg-[#F0B951] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {parsingBili ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                      <span>{parsingBili ? '解析中' : '解析'}</span>
+                    </button>
+                  </div>
+                </form>
+
+                {/* Parsed Result Card */}
+                {biliInfo && (
+                  <div className="rounded-xl border border-white/10 bg-[#0A0B0D] p-3.5 space-y-3.5">
+                    <div className="flex items-start gap-3">
+                      {biliInfo.coverUrl ? (
+                        <img
+                          src={biliInfo.coverUrl}
+                          alt={biliInfo.title}
+                          className="h-16 w-28 rounded-lg object-cover border border-white/8 shrink-0"
+                        />
+                      ) : (
+                        <div className="flex h-16 w-28 items-center justify-center rounded-lg border border-white/8 bg-[#151820] text-[#6B7280] shrink-0">
+                          <Tv className="w-5 h-5" />
+                        </div>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="line-clamp-2 text-sm font-medium text-[#F1F2F4]">
+                          {biliInfo.title}
+                        </div>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-1.5 text-xs text-[#8C93A0]">
+                          {biliInfo.uploader && <span>{biliInfo.uploader}</span>}
+                          {biliInfo.duration ? (
+                            <>
+                              {biliInfo.uploader && <span aria-hidden="true">·</span>}
+                              <span className="font-mono-num">{formatTime(biliInfo.duration)}</span>
+                            </>
+                          ) : null}
+                          {biliInfo.streamLabel && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-[#E5A93C]">可直连播放 {biliInfo.streamLabel}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Quality Selector + Download Dir */}
+                    <div className="space-y-2 border-t border-white/6 pt-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                        <label htmlFor="bili-quality" className="text-xs text-[#8C93A0] shrink-0">
+                          下载画质
+                        </label>
+                        <select
+                          id="bili-quality"
+                          value={selectedFormatId}
+                          onChange={(e) => setSelectedFormatId(e.target.value)}
+                          className="h-9 flex-1 rounded-lg border border-white/12 bg-[#121418] px-2.5 text-xs text-[#F1F2F4] focus:border-[#E5A93C]/70 focus:outline-none"
+                        >
+                          {biliInfo.formats.map((fmt) => (
+                            <option
+                              key={fmt.formatId}
+                              value={fmt.formatId}
+                              disabled={fmt.requiresFfmpeg && !biliInfo.hasFfmpeg}
+                            >
+                              {fmt.label}
+                              {fmt.fileSize ? ` · ${formatBytes(fmt.fileSize)}` : ''}
+                              {fmt.requiresFfmpeg && !biliInfo.hasFfmpeg ? '（需 ffmpeg）' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#6B7280]">
+                        <span className="truncate" title={activeDownloadDir}>
+                          保存位置：{activeDownloadDir || '默认下载目录'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handlePickDownloadDir}
+                          className="shrink-0 text-[#9CA3AF] hover:text-[#E5A93C] cursor-pointer"
+                        >
+                          更改目录
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Progress bar while downloading */}
+                    {dlProgress && (
+                      <div className="space-y-1.5 rounded-lg bg-white/[0.03] p-2.5">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-[#E5E7EB] inline-flex items-center gap-1.5">
+                            {dlProgress.status === 'done' ? (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                            ) : isDownloading ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#E5A93C]" />
+                            ) : null}
+                            <span>
+                              {dlProgress.status === 'merging'
+                                ? '正在合并音视频…'
+                                : dlProgress.status === 'done'
+                                  ? '下载完成，已加入播放列表'
+                                  : dlProgress.status === 'error'
+                                    ? '下载失败'
+                                    : dlProgress.status === 'starting'
+                                      ? '正在启动…'
+                                      : '正在下载…'}
+                            </span>
+                          </span>
+                          <span className="font-mono-num text-[#9CA3AF]">
+                            {Math.round(dlProgress.percent)}%
+                            {dlProgress.speed ? ` · ${dlProgress.speed}` : ''}
+                            {dlProgress.eta ? ` · 剩余 ${dlProgress.eta}` : ''}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                          <div
+                            className="h-full bg-[#E5A93C] transition-all duration-150"
+                            style={{width: `${Math.max(2, Math.min(100, dlProgress.percent))}%`}}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Action buttons */}
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        disabled={!biliInfo.streamUrl}
+                        onClick={handlePlayBili}
+                        className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl bg-[#E5A93C] text-xs font-semibold text-[#0A0B0D] hover:bg-[#F0B951] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                        <span>立即播放</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isDownloading}
+                        onClick={handleDownloadBili}
+                        className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-white/14 bg-white/[0.04] text-xs font-medium text-[#F1F2F4] hover:bg-white/10 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{isDownloading ? '下载中…' : '下载到本地'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <p className="text-[11px] leading-relaxed text-[#6B7280]">
+                  仅支持公开可访问的 B 站视频，供个人离线学习与观看；不会收集或存储任何账号信息。
+                </p>
+              </>
+            )}
+          </div>
+        )}
+
         <div className="mt-4 flex items-center justify-between gap-3 border-t border-white/8 pt-4">
           <button
             type="button"
@@ -317,7 +823,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
           )}
         </div>
 
-        {formError && <p className="mt-3 text-xs text-rose-400">{formError}</p>}
+        {formError && <p className="mt-3 text-xs text-rose-400 break-words">{formError}</p>}
       </div>
     </div>
   );
