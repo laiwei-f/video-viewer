@@ -36,6 +36,7 @@ fn main() {
             read_local_subtitle_bytes,
             bilibili::get_bilibili_tool_status,
             bilibili::open_local_folder,
+            bilibili::download_yt_dlp,
             bilibili::parse_bilibili_video,
             bilibili::start_bilibili_download,
             bilibili::extract_audio

@@ -198,6 +198,32 @@ export async function openLocalFolder(path: string): Promise<void> {
   await invoke('open_local_folder', {path});
 }
 
+export interface ToolDownloadProgress {
+  status: 'starting' | 'downloading' | 'done' | 'error';
+  percent: number;
+  downloadedBytes: number;
+  totalBytes?: number | null;
+  filePath?: string | null;
+  message?: string | null;
+}
+
+export async function downloadYtDlpToAppDir(): Promise<string> {
+  const {invoke} = await import('@tauri-apps/api/core');
+  return invoke<string>('download_yt_dlp');
+}
+
+export async function listenYtDlpDownloadProgress(
+  handler: (progress: ToolDownloadProgress) => void
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const {listen} = await import('@tauri-apps/api/event');
+  const unlisten = await listen<ToolDownloadProgress>(
+    'yt-dlp-download-progress',
+    (event) => handler(event.payload)
+  );
+  return unlisten;
+}
+
 export async function pickExecutableDialog(title: string): Promise<string | null> {
   if (!isTauriEnv()) return null;
   const {open} = await import('@tauri-apps/plugin-dialog');

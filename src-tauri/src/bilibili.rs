@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,6 +104,17 @@ pub struct BilibiliDownloadProgress {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDownloadProgress {
+    pub status: String, // "starting" | "downloading" | "done" | "error"
+    pub percent: f32,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub file_path: Option<String>,
+    pub message: Option<String>,
+}
+
 fn new_token() -> String {
     let mut hasher = RandomState::new().build_hasher();
     let nanos = SystemTime::now()
@@ -162,6 +173,65 @@ fn candidate_tool_names(base: &str) -> Vec<String> {
     }
 }
 
+fn is_matching_tool_filename(file_name: &str, base: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let base_l = base.to_ascii_lowercase();
+    #[cfg(windows)]
+    {
+        if lower == format!("{base_l}.exe") || lower == base_l {
+            return true;
+        }
+        // Accept GitHub release variants like yt-dlp_x86.exe, yt-dlp_win.exe, yt-dlp_arm64.exe
+        if base_l == "yt-dlp"
+            && lower.starts_with("yt-dlp")
+            && lower.ends_with(".exe")
+            && !lower.contains("update")
+        {
+            return true;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        lower == base_l
+    }
+}
+
+fn find_tool_in_dir(dir: &Path, base: &str) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    for name in candidate_tool_names(base) {
+        let p = dir.join(&name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if base.eq_ignore_ascii_case("yt-dlp") {
+        let entries = fs::read_dir(dir).ok()?;
+        let mut matches: Vec<PathBuf> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                if !path.is_file() {
+                    return None;
+                }
+                let fname = path.file_name()?.to_str()?;
+                if is_matching_tool_filename(fname, base) {
+                    Some(path)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        matches.sort();
+        if let Some(first) = matches.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
 fn find_in_path(base: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     let names = candidate_tool_names(base);
@@ -176,7 +246,7 @@ fn find_in_path(base: &str) -> Option<PathBuf> {
     None
 }
 
-fn locate_tool(base: &str, custom: Option<&str>) -> Option<PathBuf> {
+fn locate_tool_with_hint(base: &str, custom: Option<&str>, extra_dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(c) = custom {
         let trimmed = c.trim();
         if !trimmed.is_empty() {
@@ -188,17 +258,58 @@ fn locate_tool(base: &str, custom: Option<&str>) -> Option<PathBuf> {
     }
 
     let exe_dir = app_executable_dir();
-    let names = candidate_tool_names(base);
-    for dir in [exe_dir.clone(), exe_dir.join("tools"), exe_dir.join("bin")] {
-        for name in &names {
-            let p = dir.join(name);
-            if p.is_file() {
-                return Some(p);
+    let mut dirs: Vec<PathBuf> = vec![
+        exe_dir.clone(),
+        exe_dir.join("tools"),
+        exe_dir.join("bin"),
+        exe_dir.join(base),
+    ];
+    if let Some(d) = extra_dir {
+        dirs.push(d.to_path_buf());
+    }
+    if let Ok(cwd) = env::current_dir() {
+        if cwd != exe_dir {
+            dirs.push(cwd.clone());
+            dirs.push(cwd.join("tools"));
+            dirs.push(cwd.join("bin"));
+        }
+    }
+
+    for dir in &dirs {
+        if let Some(found) = find_tool_in_dir(dir, base) {
+            return Some(found);
+        }
+    }
+
+    if let Some(found) = find_in_path(base) {
+        return Some(found);
+    }
+
+    #[cfg(windows)]
+    {
+        let mut win_dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+            win_dirs.push(PathBuf::from(&local_app_data).join("Microsoft").join("WinGet").join("Links"));
+            win_dirs.push(PathBuf::from(&local_app_data).join("yt-dlp"));
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            win_dirs.push(PathBuf::from(&profile).join("scoop").join("shims"));
+            if base.eq_ignore_ascii_case("yt-dlp") {
+                win_dirs.push(PathBuf::from(&profile).join("Downloads"));
+            }
+        }
+        for dir in &win_dirs {
+            if let Some(found) = find_tool_in_dir(dir, base) {
+                return Some(found);
             }
         }
     }
 
-    find_in_path(base)
+    None
+}
+
+fn locate_tool(base: &str, custom: Option<&str>) -> Option<PathBuf> {
+    locate_tool_with_hint(base, custom, None)
 }
 
 fn probe_yt_dlp_version(yt_dlp: &Path) -> Option<String> {
@@ -526,21 +637,36 @@ fn parse_progress_line(line: &str) -> Option<(f32, Option<String>, Option<String
 }
 
 #[tauri::command]
-pub fn get_bilibili_tool_status(
+pub async fn get_bilibili_tool_status(
     custom_yt_dlp: Option<String>,
     custom_ffmpeg: Option<String>,
 ) -> ExternalToolStatus {
-    let yt = locate_tool("yt-dlp", custom_yt_dlp.as_deref());
-    let ff = locate_tool("ffmpeg", custom_ffmpeg.as_deref());
-    let yt_ver = yt.as_deref().and_then(probe_yt_dlp_version);
+    tokio::task::spawn_blocking(move || {
+        let ff = locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), None);
+        let ff_dir = ff.as_deref().and_then(|p| p.parent());
+        let yt = locate_tool_with_hint("yt-dlp", custom_yt_dlp.as_deref(), ff_dir);
+        let ff = ff.or_else(|| {
+            let yt_dir = yt.as_deref().and_then(|p| p.parent());
+            locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), yt_dir)
+        });
+        let yt_ver = yt.as_deref().and_then(probe_yt_dlp_version);
 
-    ExternalToolStatus {
-        yt_dlp_path: yt.map(|p| p.to_string_lossy().to_string()),
-        yt_dlp_version: yt_ver,
-        ffmpeg_path: ff.map(|p| p.to_string_lossy().to_string()),
+        ExternalToolStatus {
+            yt_dlp_path: yt.map(|p| p.to_string_lossy().to_string()),
+            yt_dlp_version: yt_ver,
+            ffmpeg_path: ff.map(|p| p.to_string_lossy().to_string()),
+            app_dir: app_executable_dir().to_string_lossy().to_string(),
+            default_download_dir: default_download_dir().to_string_lossy().to_string(),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| ExternalToolStatus {
+        yt_dlp_path: None,
+        yt_dlp_version: None,
+        ffmpeg_path: None,
         app_dir: app_executable_dir().to_string_lossy().to_string(),
         default_download_dir: default_download_dir().to_string_lossy().to_string(),
-    }
+    })
 }
 
 #[tauri::command]
@@ -578,6 +704,171 @@ pub fn open_local_folder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn download_yt_dlp(
+    app: AppHandle,
+    state: State<'_, BilibiliState>,
+) -> Result<String, String> {
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    let download_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_arm64.exe";
+    #[cfg(all(windows, not(target_arch = "aarch64")))]
+    let download_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+    #[cfg(not(windows))]
+    let download_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
+
+    #[cfg(windows)]
+    let target_name = "yt-dlp.exe";
+    #[cfg(not(windows))]
+    let target_name = "yt-dlp";
+
+    let exe_dir = app_executable_dir();
+    if !exe_dir.exists() {
+        fs::create_dir_all(&exe_dir).map_err(|e| format!("无法访问软件目录: {e}"))?;
+    }
+    let target_path = exe_dir.join(target_name);
+    let tmp_path = exe_dir.join(format!("{target_name}.downloading"));
+
+    let _ = app.emit(
+        "yt-dlp-download-progress",
+        ToolDownloadProgress {
+            status: "starting".to_string(),
+            percent: 0.0,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            file_path: None,
+            message: Some("正在连接 GitHub 官方发布源…".to_string()),
+        },
+    );
+
+    let emit_err = |msg: String| {
+        let _ = fs::remove_file(&tmp_path);
+        let _ = app.emit(
+            "yt-dlp-download-progress",
+            ToolDownloadProgress {
+                status: "error".to_string(),
+                percent: 0.0,
+                downloaded_bytes: 0,
+                total_bytes: None,
+                file_path: None,
+                message: Some(msg.clone()),
+            },
+        );
+        Err(msg)
+    };
+
+    let mut file = match fs::File::create(&tmp_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return emit_err(format!("软件目录不可写入（请将 EXE 放到桌面或非系统盘文件夹后重试）: {e}"));
+        }
+    };
+
+    let mut resp = match state
+        .http
+        .get(download_url)
+        .header("User-Agent", "PureReel/1.0")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return emit_err(format!("无法连接 GitHub 下载 yt-dlp（如网络受限可手动下载后选择路径）: {e}"));
+        }
+    };
+
+    if !resp.status().is_success() {
+        return emit_err(format!(
+            "下载失败（HTTP {}），请检查网络或改用手动下载",
+            resp.status().as_u16()
+        ));
+    }
+
+    let total_bytes = resp.content_length();
+    let mut downloaded: u64 = 0;
+    let mut last_emit_bytes: u64 = 0;
+    let mut header_bytes: Vec<u8> = Vec::with_capacity(2);
+
+    while let Some(chunk) = match resp.chunk().await {
+        Ok(c) => c,
+        Err(e) => return emit_err(format!("下载中断，请重试: {e}")),
+    } {
+        if header_bytes.len() < 2 {
+            let need = 2 - header_bytes.len();
+            let take = chunk.len().min(need);
+            header_bytes.extend_from_slice(&chunk[..take]);
+        }
+        if let Err(e) = file.write_all(&chunk) {
+            return emit_err(format!("写入文件失败: {e}"));
+        }
+        downloaded += chunk.len() as u64;
+        if downloaded - last_emit_bytes >= 200 * 1024 || total_bytes == Some(downloaded) {
+            last_emit_bytes = downloaded;
+            let pct = total_bytes
+                .filter(|t| *t > 0)
+                .map(|t| ((downloaded as f64 / t as f64) * 100.0).clamp(0.0, 99.0) as f32)
+                .unwrap_or(0.0);
+            let _ = app.emit(
+                "yt-dlp-download-progress",
+                ToolDownloadProgress {
+                    status: "downloading".to_string(),
+                    percent: pct,
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                    file_path: None,
+                    message: None,
+                },
+            );
+        }
+    }
+
+    if let Err(e) = file.flush() {
+        return emit_err(format!("保存文件失败: {e}"));
+    }
+    drop(file);
+
+    if downloaded < 1024 * 1024 {
+        return emit_err("下载的文件不完整，请检查网络后重试".to_string());
+    }
+    #[cfg(windows)]
+    {
+        if header_bytes.len() < 2 || header_bytes[0] != 0x4D || header_bytes[1] != 0x5A {
+            return emit_err("下载内容不是有效的 Windows 可执行文件".to_string());
+        }
+    }
+
+    if target_path.exists() {
+        let _ = fs::remove_file(&target_path);
+    }
+    if let Err(e) = fs::rename(&tmp_path, &target_path) {
+        return emit_err(format!("保存 yt-dlp 失败: {e}"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(&target_path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(&target_path, perms);
+        }
+    }
+
+    let final_path = target_path.to_string_lossy().to_string();
+    let _ = app.emit(
+        "yt-dlp-download-progress",
+        ToolDownloadProgress {
+            status: "done".to_string(),
+            percent: 100.0,
+            downloaded_bytes: downloaded,
+            total_bytes: Some(downloaded),
+            file_path: Some(final_path.clone()),
+            message: Some("yt-dlp 下载完成".to_string()),
+        },
+    );
+
+    Ok(final_path)
+}
+
+#[tauri::command]
 pub async fn parse_bilibili_video(
     state: State<'_, BilibiliState>,
     input: String,
@@ -585,9 +876,12 @@ pub async fn parse_bilibili_video(
     custom_ffmpeg: Option<String>,
 ) -> Result<BilibiliVideoInfo, String> {
     let normalized = normalize_bilibili_input(&input)?;
-    let yt_dlp = locate_tool("yt-dlp", custom_yt_dlp.as_deref())
+    let ff = locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), None);
+    let ff_dir = ff.as_deref().and_then(|p| p.parent());
+    let yt_dlp = locate_tool_with_hint("yt-dlp", custom_yt_dlp.as_deref(), ff_dir)
         .ok_or_else(|| "未检测到 yt-dlp，请先将 yt-dlp.exe 放在软件同目录或手动选择路径".to_string())?;
-    let has_ffmpeg = locate_tool("ffmpeg", custom_ffmpeg.as_deref()).is_some();
+    let has_ffmpeg = ff.is_some()
+        || locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), yt_dlp.parent()).is_some();
 
     let url_clone = normalized.clone();
     let yt_clone = yt_dlp.clone();
@@ -822,9 +1116,12 @@ pub fn start_bilibili_download(
     custom_ffmpeg: Option<String>,
 ) -> Result<(), String> {
     let normalized = normalize_bilibili_input(&input)?;
-    let yt_dlp = locate_tool("yt-dlp", custom_yt_dlp.as_deref())
+    let ffmpeg_initial = locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), None);
+    let ff_dir = ffmpeg_initial.as_deref().and_then(|p| p.parent());
+    let yt_dlp = locate_tool_with_hint("yt-dlp", custom_yt_dlp.as_deref(), ff_dir)
         .ok_or_else(|| "未检测到 yt-dlp，请先配置外置工具路径".to_string())?;
-    let ffmpeg = locate_tool("ffmpeg", custom_ffmpeg.as_deref());
+    let ffmpeg = ffmpeg_initial
+        .or_else(|| locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), yt_dlp.parent()));
 
     let out_dir = match output_dir {
         Some(ref s) if !s.trim().is_empty() => PathBuf::from(s.trim()),

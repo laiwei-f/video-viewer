@@ -21,10 +21,12 @@ import {readSubtitleFile} from '../utils/subtitleParser';
 import {
   type BilibiliDownloadProgress,
   type BilibiliVideoInfo,
+  downloadYtDlpToAppDir,
   type ExternalToolStatus,
   getBilibiliToolStatus,
   isTauriEnv,
   listenBilibiliDownloadProgress,
+  listenYtDlpDownloadProgress,
   openLocalFolder,
   openNativeSubtitleDialog,
   openNativeVideoDialog,
@@ -33,6 +35,7 @@ import {
   pickExecutableDialog,
   readLocalSubtitleFromPath,
   startBilibiliDownload,
+  type ToolDownloadProgress,
 } from '../utils/tauriBridge';
 
 const BILI_TOOLS_KEY = 'purereel_bili_tools_v1';
@@ -95,6 +98,8 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   const [biliPrefs, setBiliPrefs] = useState<BiliToolPrefs>(loadBiliPrefs);
   const [toolStatus, setToolStatus] = useState<ExternalToolStatus | null>(null);
   const [checkingTools, setCheckingTools] = useState(false);
+  const [ytDlpDownloading, setYtDlpDownloading] = useState(false);
+  const [ytDlpProgress, setYtDlpProgress] = useState<ToolDownloadProgress | null>(null);
   const [biliInput, setBiliInput] = useState('');
   const [parsingBili, setParsingBili] = useState(false);
   const [biliInfo, setBiliInfo] = useState<BilibiliVideoInfo | null>(null);
@@ -152,6 +157,23 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
       unlisten?.();
     };
   }, [open, isTauri, attachedSub, onAddLocalPaths, onNotify]);
+
+  useEffect(() => {
+    if (!open || !isTauri) return;
+    let unlisten: (() => void) | undefined;
+    listenYtDlpDownloadProgress((prog) => {
+      setYtDlpProgress(prog);
+      if (prog.status === 'error') {
+        setYtDlpDownloading(false);
+        setFormError(prog.message || '下载 yt-dlp.exe 失败');
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [open, isTauri]);
 
   if (!open) return null;
 
@@ -259,18 +281,46 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   };
 
   const handlePickTool = async (kind: 'yt-dlp' | 'ffmpeg') => {
-    const selected = await pickExecutableDialog(
-      kind === 'yt-dlp' ? '选择 yt-dlp.exe' : '选择 ffmpeg.exe'
-    );
-    if (!selected) return;
-    const next: BiliToolPrefs = {
-      ...biliPrefs,
-      ...(kind === 'yt-dlp' ? {customYtDlp: selected} : {customFfmpeg: selected}),
-    };
-    setBiliPrefs(next);
-    saveBiliPrefs(next);
+    try {
+      const selected = await pickExecutableDialog(
+        kind === 'yt-dlp' ? '选择 yt-dlp.exe' : '选择 ffmpeg.exe'
+      );
+      if (!selected) return;
+      const next: BiliToolPrefs = {
+        ...biliPrefs,
+        ...(kind === 'yt-dlp' ? {customYtDlp: selected} : {customFfmpeg: selected}),
+      };
+      setBiliPrefs(next);
+      saveBiliPrefs(next);
+      setFormError(null);
+      refreshToolStatus(next);
+    } catch {
+      setFormError(`无法打开文件选择框，请将 ${kind}.exe 放在软件同目录后点「重检」。`);
+    }
+  };
+
+  const handleDownloadYtDlp = async () => {
+    if (ytDlpDownloading) return;
     setFormError(null);
-    refreshToolStatus(next);
+    setYtDlpDownloading(true);
+    setYtDlpProgress({
+      status: 'starting',
+      percent: 0,
+      downloadedBytes: 0,
+      message: '正在准备下载 yt-dlp.exe…',
+    });
+    try {
+      const savedPath = await downloadYtDlpToAppDir();
+      const next: BiliToolPrefs = {...biliPrefs, customYtDlp: undefined};
+      setBiliPrefs(next);
+      saveBiliPrefs(next);
+      await refreshToolStatus(next);
+      onNotify?.(`已下载 yt-dlp.exe 到软件目录：${savedPath}`);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setYtDlpDownloading(false);
+    }
   };
 
   const handlePickDownloadDir = async () => {
@@ -569,7 +619,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/6 pt-2">
-                    <div className="min-w-0">
+                    <div className="min-w-0" title={toolStatus?.ytDlpPath || biliPrefs.customYtDlp || undefined}>
                       <span className="text-[#8C93A0]">yt-dlp（必需）：</span>
                       {toolStatus?.ytDlpPath ? (
                         <span className="text-emerald-400">
@@ -581,14 +631,29 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       {!toolStatus?.ytDlpPath && (
-                        <button
-                          type="button"
-                          onClick={() => handleCopyText(YT_DLP_RELEASE_URL, 'yt-dlp 下载地址')}
-                          className="inline-flex items-center gap-1 text-[#9CA3AF] hover:text-[#E5A93C] cursor-pointer"
-                        >
-                          <Copy className="w-3 h-3" aria-hidden="true" />
-                          <span>复制官网链接</span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            disabled={ytDlpDownloading}
+                            onClick={handleDownloadYtDlp}
+                            className="inline-flex items-center gap-1 rounded-md bg-[#E5A93C] px-2.5 py-1 text-[11px] font-semibold text-[#0A0B0D] hover:bg-[#F0B951] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                          >
+                            {ytDlpDownloading ? (
+                              <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                            ) : (
+                              <Download className="w-3 h-3" aria-hidden="true" />
+                            )}
+                            <span>{ytDlpDownloading ? '下载中…' : '一键下载'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyText(YT_DLP_RELEASE_URL, 'yt-dlp 下载地址')}
+                            className="inline-flex items-center gap-1 text-[#9CA3AF] hover:text-[#E5A93C] cursor-pointer"
+                          >
+                            <Copy className="w-3 h-3" aria-hidden="true" />
+                            <span>复制链接</span>
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
@@ -600,8 +665,51 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
                     </div>
                   </div>
 
+                  {!toolStatus?.ytDlpPath && ytDlpDownloading && ytDlpProgress && (
+                    <div className="space-y-1.5 rounded-lg bg-white/[0.03] px-2.5 py-2">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#D1D5DB]">
+                        <span>
+                          {ytDlpProgress.status === 'starting'
+                            ? '正在连接 GitHub 官方发布源…'
+                            : '正在下载 yt-dlp.exe 到软件目录…'}
+                        </span>
+                        <span className="font-mono-num text-[#9CA3AF] shrink-0">
+                          {ytDlpProgress.totalBytes
+                            ? `${Math.round(ytDlpProgress.percent)}% · ${formatBytes(ytDlpProgress.downloadedBytes)} / ${formatBytes(ytDlpProgress.totalBytes)}`
+                            : formatBytes(ytDlpProgress.downloadedBytes)}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                        <div
+                          className="h-full bg-[#E5A93C] transition-all duration-150"
+                          style={{
+                            width: `${ytDlpProgress.totalBytes ? Math.max(4, Math.min(100, ytDlpProgress.percent)) : 28}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {!toolStatus?.ytDlpPath && !ytDlpDownloading && (
+                    <p className="rounded-lg bg-white/[0.03] px-2.5 py-2 text-[11px] leading-relaxed text-[#9CA3AF]">
+                      {biliPrefs.customYtDlp ? (
+                        <>
+                          之前选择的路径已失效（<span className="font-mono-num break-all">{biliPrefs.customYtDlp}</span>），请点「一键下载」或重新「选择路径」。
+                        </>
+                      ) : (
+                        <>
+                          点「一键下载」可自动下载官方 <span className="font-mono-num text-[#E5E7EB]">yt-dlp.exe</span> 到软件目录
+                          {toolStatus?.appDir ? (
+                            <>（<span className="font-mono-num break-all">{toolStatus.appDir}</span>）</>
+                          ) : null}
+                          。若网络无法直连 GitHub，请手动下载 <span className="font-mono-num text-[#E5E7EB]">yt-dlp.exe</span> 后点「选择路径」。
+                        </>
+                      )}
+                    </p>
+                  )}
+
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
+                    <div className="min-w-0" title={toolStatus?.ffmpegPath || biliPrefs.customFfmpeg || undefined}>
                       <span className="text-[#8C93A0]">ffmpeg（可选，合并高清）：</span>
                       {toolStatus?.ffmpegPath ? (
                         <span className="text-emerald-400">已就绪</span>
