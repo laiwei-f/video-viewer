@@ -19,6 +19,7 @@ import {pickLocalFilesWithHandles, supportsFileSystemAccess} from '../utils/file
 import {detectVideoFormat, formatBytes, formatTime, getDisplayTitleFromName} from '../utils/format';
 import {readSubtitleFile} from '../utils/subtitleParser';
 import {
+  type BiliCookieSource,
   type BilibiliVideoInfo,
   downloadYtDlpToAppDir,
   type ExternalToolStatus,
@@ -29,6 +30,7 @@ import {
   openNativeSubtitleDialog,
   openNativeVideoDialog,
   parseBilibiliVideo,
+  pickCookiesFileDialog,
   pickDirectoryDialog,
   pickExecutableDialog,
   readLocalSubtitleFromPath,
@@ -43,6 +45,25 @@ interface BiliToolPrefs {
   customYtDlp?: string;
   customFfmpeg?: string;
   downloadDir?: string;
+  cookiesSource?: BiliCookieSource;
+  cookiesFile?: string;
+}
+
+function resolveCookieArgs(prefs: BiliToolPrefs): {
+  cookiesBrowser?: string;
+  cookiesFile?: string;
+} {
+  if (
+    prefs.cookiesSource === 'firefox' ||
+    prefs.cookiesSource === 'edge' ||
+    prefs.cookiesSource === 'chrome'
+  ) {
+    return {cookiesBrowser: prefs.cookiesSource};
+  }
+  if (prefs.cookiesSource === 'cookies_file' && prefs.cookiesFile?.trim()) {
+    return {cookiesFile: prefs.cookiesFile.trim()};
+  }
+  return {};
 }
 
 function loadBiliPrefs(): BiliToolPrefs {
@@ -93,6 +114,8 @@ interface AddMediaModalProps {
     outputDir?: string;
     customYtDlp?: string;
     customFfmpeg?: string;
+    cookiesBrowser?: string;
+    cookiesFile?: string;
     subtitle?: SubtitleTrack;
   }) => Promise<string>;
   onOpenDownloads?: () => void;
@@ -140,7 +163,11 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
     setCheckingTools(true);
     const cfg = override ?? biliPrefs;
     try {
-      const status = await getBilibiliToolStatus(cfg.customYtDlp, cfg.customFfmpeg);
+      const status = await getBilibiliToolStatus(
+        cfg.customYtDlp,
+        cfg.customFfmpeg,
+        cfg.cookiesSource === 'cookies_file' ? cfg.cookiesFile : undefined
+      );
       setToolStatus(status);
     } catch {
       setToolStatus(null);
@@ -381,10 +408,13 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
     setLastTaskId(null);
     setParsingBili(true);
     try {
+      const ck = resolveCookieArgs(biliPrefs);
       const info = await parseBilibiliVideo(
         biliInput.trim(),
         biliPrefs.customYtDlp,
-        biliPrefs.customFfmpeg
+        biliPrefs.customFfmpeg,
+        ck.cookiesBrowser,
+        ck.cookiesFile
       );
       setBiliInfo(info);
       setSelectedFormatId(info.formats[0]?.formatId || '');
@@ -421,6 +451,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
     setFormError(null);
     const chosenFmt = biliInfo.formats.find((f) => f.formatId === selectedFormatId) || biliInfo.formats[0];
     try {
+      const ck = resolveCookieArgs(biliPrefs);
       const taskId = await onStartBiliDownload({
         inputUrl: biliInfo.inputUrl,
         title: biliInfo.title,
@@ -431,6 +462,8 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
         outputDir: biliPrefs.downloadDir || toolStatus?.defaultDownloadDir,
         customYtDlp: biliPrefs.customYtDlp,
         customFfmpeg: biliPrefs.customFfmpeg,
+        cookiesBrowser: ck.cookiesBrowser,
+        cookiesFile: ck.cookiesFile,
         subtitle: attachedSub,
       });
       setLastTaskId(taskId);
@@ -779,6 +812,104 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
                         {toolStatus?.ffmpegPath ? '更换' : '选择路径'}
                       </button>
                     </div>
+                  </div>
+
+                  {/* Browser cookie source for unlocking browser-matched max quality */}
+                  <div className="space-y-2 border-t border-white/6 pt-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="text-[#8C93A0]">画质登录态：</span>
+                        {biliPrefs.cookiesSource === 'firefox' ||
+                        biliPrefs.cookiesSource === 'edge' ||
+                        biliPrefs.cookiesSource === 'chrome' ? (
+                          <span className="text-emerald-400">
+                            自动读取 {biliPrefs.cookiesSource === 'firefox' ? 'Firefox' : biliPrefs.cookiesSource === 'edge' ? 'Edge' : 'Chrome'}
+                          </span>
+                        ) : biliPrefs.cookiesSource === 'cookies_file' && biliPrefs.cookiesFile ? (
+                          <span className="text-emerald-400" title={biliPrefs.cookiesFile}>
+                            已选 cookies.txt
+                          </span>
+                        ) : toolStatus?.cookiesFilePath ? (
+                          <span className="text-emerald-400" title={toolStatus.cookiesFilePath}>
+                            已自动识别 cookies.txt
+                          </span>
+                        ) : (
+                          <span className="text-[#9CA3AF]">游客模式（最高 1080P）</span>
+                        )}
+                      </div>
+                      <select
+                        aria-label="选择 B 站画质登录态来源"
+                        value={biliPrefs.cookiesSource || 'none'}
+                        onChange={(e) => {
+                          const src = e.target.value as BiliCookieSource;
+                          const next: BiliToolPrefs = {
+                            ...biliPrefs,
+                            cookiesSource: src,
+                            ...(src === 'cookies_file' ? {} : {}),
+                          };
+                          setBiliPrefs(next);
+                          saveBiliPrefs(next);
+                          refreshToolStatus(next);
+                        }}
+                        className="h-7 rounded-md border border-white/12 bg-[#14171D] px-2 text-[11px] text-[#E5E7EB] focus:outline-none focus:border-[#E5A93C]/70 cursor-pointer"
+                      >
+                        <option value="none">不使用（游客 / 自动识别）</option>
+                        <option value="cookies_file">使用 cookies.txt 文件（推荐）</option>
+                        <option value="firefox">自动读取 Firefox</option>
+                        <option value="edge">自动读取 Edge</option>
+                        <option value="chrome">自动读取 Chrome</option>
+                      </select>
+                    </div>
+                    {biliPrefs.cookiesSource === 'cookies_file' && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-[11px]">
+                        <span
+                          className="min-w-0 truncate font-mono-num text-[#9CA3AF]"
+                          title={biliPrefs.cookiesFile || undefined}
+                        >
+                          {biliPrefs.cookiesFile || '尚未选择 cookies.txt'}
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {biliPrefs.cookiesFile && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next: BiliToolPrefs = {
+                                  ...biliPrefs,
+                                  cookiesFile: undefined,
+                                };
+                                setBiliPrefs(next);
+                                saveBiliPrefs(next);
+                                refreshToolStatus(next);
+                              }}
+                              className="text-[#9CA3AF] hover:text-rose-400 cursor-pointer"
+                            >
+                              清除
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const picked = await pickCookiesFileDialog('选择 B 站 cookies.txt 文件');
+                              if (!picked) return;
+                              const next: BiliToolPrefs = {
+                                ...biliPrefs,
+                                cookiesSource: 'cookies_file',
+                                cookiesFile: picked,
+                              };
+                              setBiliPrefs(next);
+                              saveBiliPrefs(next);
+                              refreshToolStatus(next);
+                            }}
+                            className="text-[#E5A93C] hover:underline cursor-pointer"
+                          >
+                            选择文件
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    <p className="text-[11px] leading-relaxed text-[#6B7280]">
+                      启用后解析与下载将同步你浏览器账号/大会员的最高画质（1080P 高码率、1080P60、4K 等）。将 <span className="font-mono-num text-[#9CA3AF]">cookies.txt</span> 放入软件 <span className="font-mono-num text-[#9CA3AF]">data/</span> 目录也会自动识别。
+                    </p>
                   </div>
                 </div>
 

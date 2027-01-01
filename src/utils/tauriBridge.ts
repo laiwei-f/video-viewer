@@ -185,10 +185,13 @@ export function getBaseNameFromPath(filePath: string): string {
 
 /* ---------- Bilibili Desktop Integration (external yt-dlp + optional ffmpeg) ---------- */
 
+export type BiliCookieSource = 'none' | 'cookies_file' | 'firefox' | 'edge' | 'chrome';
+
 export interface ExternalToolStatus {
   ytDlpPath: string | null;
   ytDlpVersion: string | null;
   ffmpegPath: string | null;
+  cookiesFilePath: string | null;
   appDir: string;
   defaultDownloadDir: string;
 }
@@ -229,13 +232,15 @@ export interface BilibiliDownloadProgress {
 
 export async function getBilibiliToolStatus(
   customYtDlp?: string,
-  customFfmpeg?: string
+  customFfmpeg?: string,
+  cookiesFile?: string
 ): Promise<ExternalToolStatus | null> {
   if (!isTauriEnv()) return null;
   const {invoke} = await import('@tauri-apps/api/core');
   return invoke<ExternalToolStatus>('get_bilibili_tool_status', {
     customYtDlp: customYtDlp || null,
     customFfmpeg: customFfmpeg || null,
+    cookiesFile: cookiesFile || null,
   });
 }
 
@@ -298,16 +303,36 @@ export async function pickDirectoryDialog(title: string): Promise<string | null>
   return typeof selected === 'string' ? selected : null;
 }
 
+export async function pickCookiesFileDialog(title: string): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  const {open} = await import('@tauri-apps/plugin-dialog');
+  const selected = await open({
+    multiple: false,
+    title,
+    filters: [
+      {
+        name: 'Cookies 文件',
+        extensions: ['txt'],
+      },
+    ],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
 export async function parseBilibiliVideo(
   input: string,
   customYtDlp?: string,
-  customFfmpeg?: string
+  customFfmpeg?: string,
+  cookiesBrowser?: string,
+  cookiesFile?: string
 ): Promise<BilibiliVideoInfo> {
   const {invoke} = await import('@tauri-apps/api/core');
   return invoke<BilibiliVideoInfo>('parse_bilibili_video', {
     input,
     customYtDlp: customYtDlp || null,
     customFfmpeg: customFfmpeg || null,
+    cookiesBrowser: cookiesBrowser || null,
+    cookiesFile: cookiesFile || null,
   });
 }
 
@@ -318,6 +343,8 @@ export async function startBilibiliDownload(params: {
   outputDir?: string;
   customYtDlp?: string;
   customFfmpeg?: string;
+  cookiesBrowser?: string;
+  cookiesFile?: string;
 }): Promise<void> {
   const {invoke} = await import('@tauri-apps/api/core');
   await invoke('start_bilibili_download', {
@@ -327,6 +354,8 @@ export async function startBilibiliDownload(params: {
     outputDir: params.outputDir || null,
     customYtDlp: params.customYtDlp || null,
     customFfmpeg: params.customFfmpeg || null,
+    cookiesBrowser: params.cookiesBrowser || null,
+    cookiesFile: params.cookiesFile || null,
   });
 }
 

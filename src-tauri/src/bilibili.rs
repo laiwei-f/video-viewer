@@ -71,6 +71,7 @@ pub struct ExternalToolStatus {
     pub yt_dlp_path: Option<String>,
     pub yt_dlp_version: Option<String>,
     pub ffmpeg_path: Option<String>,
+    pub cookies_file_path: Option<String>,
     pub app_dir: String,
     pub default_download_dir: String,
 }
@@ -901,6 +902,7 @@ fn parse_progress_line(line: &str) -> Option<(f32, Option<String>, Option<String
 pub async fn get_bilibili_tool_status(
     custom_yt_dlp: Option<String>,
     custom_ffmpeg: Option<String>,
+    cookies_file: Option<String>,
 ) -> ExternalToolStatus {
     tokio::task::spawn_blocking(move || {
         let ff = locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), None);
@@ -911,11 +913,13 @@ pub async fn get_bilibili_tool_status(
             locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), yt_dir)
         });
         let yt_ver = yt.as_deref().and_then(probe_yt_dlp_version);
+        let detected_cookies = resolve_cookies_file(cookies_file.as_deref());
 
         ExternalToolStatus {
             yt_dlp_path: yt.map(|p| p.to_string_lossy().to_string()),
             yt_dlp_version: yt_ver,
             ffmpeg_path: ff.map(|p| p.to_string_lossy().to_string()),
+            cookies_file_path: detected_cookies.map(|p| p.to_string_lossy().to_string()),
             app_dir: app_executable_dir().to_string_lossy().to_string(),
             default_download_dir: default_download_dir().to_string_lossy().to_string(),
         }
@@ -925,6 +929,7 @@ pub async fn get_bilibili_tool_status(
         yt_dlp_path: None,
         yt_dlp_version: None,
         ffmpeg_path: None,
+        cookies_file_path: None,
         app_dir: app_executable_dir().to_string_lossy().to_string(),
         default_download_dir: default_download_dir().to_string_lossy().to_string(),
     })
@@ -1411,7 +1416,166 @@ async fn fetch_bili_guest_cookies(http: &reqwest::Client) -> Option<String> {
     if !b4.is_empty() {
         parts.push(format!("buvid4={b4}"));
     }
+    let b_nut = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if b_nut > 0 {
+        parts.push(format!("b_nut={b_nut}"));
+    }
     Some(parts.join("; "))
+}
+
+const MAX_COOKIES_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn validate_cookie_browser(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "firefox" => Some("firefox"),
+        "edge" => Some("edge"),
+        "chrome" => Some("chrome"),
+        _ => None,
+    }
+}
+
+fn resolve_cookies_file(custom: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = custom {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    let exe_dir = app_executable_dir();
+    let in_data = exe_dir.join("data").join("cookies.txt");
+    if in_data.is_file() {
+        return Some(in_data);
+    }
+    let next_to_exe = exe_dir.join("cookies.txt");
+    if next_to_exe.is_file() {
+        return Some(next_to_exe);
+    }
+    None
+}
+
+fn parse_netscape_bili_cookies(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_COOKIES_FILE_BYTES {
+        return None;
+    }
+    let content = fs::read_to_string(path).ok()?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let clean = if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+            rest
+        } else if line.starts_with('#') {
+            continue;
+        } else {
+            line
+        };
+        let cols: Vec<&str> = clean.split('\t').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let domain = cols[0].trim().to_ascii_lowercase();
+        let is_bili = domain == "bilibili.com" || domain.ends_with(".bilibili.com");
+        if !is_bili {
+            continue;
+        }
+        let name = cols[5].trim();
+        let value = cols[6].trim();
+        if name.is_empty() || name.contains(';') || value.contains(';') || name.contains('=') {
+            continue;
+        }
+        if let Some(&idx) = seen.get(name) {
+            pairs[idx].1 = value.to_string();
+        } else {
+            seen.insert(name.to_string(), pairs.len());
+            pairs.push((name.to_string(), value.to_string()));
+        }
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    Some(
+        pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
+
+fn merge_cookie_header(auth_cookie: Option<&str>, guest_cookie: Option<&str>) -> Option<String> {
+    let auth = auth_cookie.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let guest = guest_cookie.map(|s| s.trim()).filter(|s| !s.is_empty());
+    match (auth, guest) {
+        (None, None) => None,
+        (Some(a), None) => Some(a.to_string()),
+        (None, Some(g)) => Some(g.to_string()),
+        (Some(a), Some(g)) => {
+            let existing_keys: Vec<String> = a
+                .split(';')
+                .filter_map(|p| p.split('=').next().map(|k| k.trim().to_ascii_lowercase()))
+                .collect();
+            let mut combined = a.to_string();
+            for pair in g.split(';') {
+                let p = pair.trim();
+                if let Some(k) = p.split('=').next() {
+                    let kl = k.trim().to_ascii_lowercase();
+                    if !kl.is_empty() && !existing_keys.contains(&kl) {
+                        combined.push_str("; ");
+                        combined.push_str(p);
+                    }
+                }
+            }
+            Some(combined)
+        }
+    }
+}
+
+fn apply_yt_dlp_cookie_args(
+    cmd: &mut Command,
+    cookies_browser: Option<&'static str>,
+    cookies_file: Option<&Path>,
+) {
+    if let Some(path) = cookies_file {
+        cmd.arg("--cookies").arg(path);
+    } else if let Some(browser) = cookies_browser {
+        cmd.arg("--cookies-from-browser").arg(browser);
+    }
+}
+
+fn cookie_error_hint(cookies_browser: Option<&str>, stderr: &str) -> &'static str {
+    if cookies_browser.is_some() {
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("cookie")
+            || lower.contains("dpapi")
+            || lower.contains("decrypt")
+            || lower.contains("permission")
+            || lower.contains("database")
+            || lower.contains("locked")
+            || lower.contains("app-bound")
+            || lower.contains("key")
+        {
+            return "（读取浏览器登录态失败：新版 Chrome/Edge 可能锁定或加密了 Cookie，建议改用 Firefox 或导出的 cookies.txt）";
+        }
+    }
+    ""
 }
 
 async fn fetch_bili_wbi_mixin(http: &reqwest::Client, cookie: Option<&str>) -> Option<String> {
@@ -1446,6 +1610,44 @@ fn dash_max_height(json: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+fn dash_quality_score(json: &Value) -> (u64, bool, u64) {
+    let arr = match json
+        .get("data")
+        .and_then(|d| d.get("dash"))
+        .and_then(|dash| dash.get("video"))
+        .and_then(|v| v.as_array())
+    {
+        Some(a) => a,
+        None => return (0, false, 0),
+    };
+    let max_h = arr
+        .iter()
+        .filter_map(|item| item.get("height").and_then(|h| h.as_u64()))
+        .max()
+        .unwrap_or(0);
+    if max_h == 0 {
+        return (0, false, 0);
+    }
+    let mut has_h264_max = false;
+    let mut max_bw = 0u64;
+    for item in arr {
+        let h = item.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+        if h != max_h {
+            continue;
+        }
+        let codecid = item.get("codecid").and_then(|v| v.as_u64()).unwrap_or(0);
+        let codecs = item.get("codecs").and_then(|v| v.as_str()).unwrap_or("");
+        if codecid == 7 || codecs.starts_with("avc") {
+            has_h264_max = true;
+        }
+        let bw = item.get("bandwidth").and_then(|v| v.as_u64()).unwrap_or(0);
+        if bw > max_bw {
+            max_bw = bw;
+        }
+    }
+    (max_h, has_h264_max, max_bw)
+}
+
 async fn request_bili_playurl(
     http: &reqwest::Client,
     url: &str,
@@ -1478,11 +1680,16 @@ async fn fetch_bilibili_dash_mpd(
     id: &str,
     url: &str,
     fallback_dur: Option<f64>,
+    auth_cookie: Option<&str>,
 ) -> Option<(String, String)> {
     let (is_bvid, vid) = extract_bvid_or_aid(id, url)?;
     let part = extract_part_number(id, url);
 
+    let has_auth = auth_cookie
+        .map(|c| c.contains("SESSDATA="))
+        .unwrap_or(false);
     let guest_cookie = fetch_bili_guest_cookies(&state.http).await;
+    let merged_cookie = merge_cookie_header(auth_cookie, guest_cookie.as_deref());
     let page_ref = if is_bvid {
         format!("https://www.bilibili.com/video/{vid}/")
     } else {
@@ -1500,7 +1707,7 @@ async fn fetch_bilibili_dash_mpd(
         .header("Referer", &page_ref)
         .header("Origin", "https://www.bilibili.com")
         .header("User-Agent", BILI_USER_AGENT);
-    if let Some(ref c) = guest_cookie {
+    if let Some(ref c) = merged_cookie {
         view_req = view_req.header("Cookie", c);
     }
     let view_resp = view_req.send().await.ok()?;
@@ -1516,44 +1723,65 @@ async fn fetch_bilibili_dash_mpd(
         .or_else(|| data.get("cid"))
         .and_then(|v| v.as_u64())?;
 
-    // 1) Try WBI-signed playurl with try_look=1 + fnval=4048 (unlocks 720P/1080P for unauthenticated requests)
+    // 1) Try WBI-signed playurl with fnval=4048 + fourk=1.
+    //    Authenticated cookies omit try_look=1 so Bilibili returns the account's exact max tier (4K/1080P60/1080P+).
     let mut best_json: Option<Value> = None;
-    if let Some(mixin) = fetch_bili_wbi_mixin(&state.http, guest_cookie.as_deref()).await {
-        let mut params = vec![
-            (if is_bvid { "bvid" } else { "avid" }, vid.clone()),
-            ("cid", cid.to_string()),
-            ("fnval", "4048".to_string()),
-            ("fnver", "0".to_string()),
-            ("fourk", "1".to_string()),
-            ("qn", "80".to_string()),
-            ("try_look", "1".to_string()),
-        ];
-        let signed = sign_wbi_query(std::mem::take(&mut params), &mixin);
-        let wbi_url = format!("https://api.bilibili.com/x/player/wbi/playurl?{signed}");
-        if let Some(j) =
-            request_bili_playurl(&state.http, &wbi_url, &page_ref, guest_cookie.as_deref()).await
-        {
-            best_json = Some(j);
+    let consider = |best: &mut Option<Value>, candidate: Value| {
+        let cand_score = dash_quality_score(&candidate);
+        let best_score = best.as_ref().map(dash_quality_score).unwrap_or((0, false, 0));
+        if cand_score > best_score {
+            *best = Some(candidate);
+        }
+    };
+    if let Some(mixin) = fetch_bili_wbi_mixin(&state.http, merged_cookie.as_deref()).await {
+        for qn in ["127", "120", "80"] {
+            let mut params = vec![
+                (if is_bvid { "bvid" } else { "avid" }, vid.clone()),
+                ("cid", cid.to_string()),
+                ("fnval", "4048".to_string()),
+                ("fnver", "0".to_string()),
+                ("fourk", "1".to_string()),
+                ("qn", qn.to_string()),
+            ];
+            if !has_auth {
+                params.push(("try_look", "1".to_string()));
+            }
+            let signed = sign_wbi_query(std::mem::take(&mut params), &mixin);
+            let wbi_url = format!("https://api.bilibili.com/x/player/wbi/playurl?{signed}");
+            if let Some(j) =
+                request_bili_playurl(&state.http, &wbi_url, &page_ref, merged_cookie.as_deref()).await
+            {
+                consider(&mut best_json, j);
+            }
+            let (bh, has_avc, _) = best_json.as_ref().map(dash_quality_score).unwrap_or((0, false, 0));
+            if bh >= if has_auth { 2160 } else { 1080 } && has_avc {
+                break;
+            }
         }
     }
 
-    // 2) Fallback / compare with legacy playurl + try_look=1 if WBI failed or returned < 720P
-    if best_json.as_ref().map(dash_max_height).unwrap_or(0) < 720 {
-        let legacy_url = if is_bvid {
-            format!(
-                "https://api.bilibili.com/x/player/playurl?bvid={vid}&cid={cid}&qn=80&fnval=4048&fnver=0&fourk=1&try_look=1"
-            )
-        } else {
-            format!(
-                "https://api.bilibili.com/x/player/playurl?avid={vid}&cid={cid}&qn=80&fnval=4048&fnver=0&fourk=1&try_look=1"
-            )
-        };
-        if let Some(j) =
-            request_bili_playurl(&state.http, &legacy_url, &page_ref, guest_cookie.as_deref()).await
-        {
-            let best_h = best_json.as_ref().map(dash_max_height).unwrap_or(0);
-            if dash_max_height(&j) > best_h {
-                best_json = Some(j);
+    // 2) Fallback / compare with legacy playurl whenever best is below target tier or lacks H.264
+    let (bh, has_avc, _) = best_json.as_ref().map(dash_quality_score).unwrap_or((0, false, 0));
+    if bh < if has_auth { 2160 } else { 1080 } || !has_avc {
+        let look_suffix = if has_auth { "" } else { "&try_look=1" };
+        for qn in ["127", "120", "80"] {
+            let legacy_url = if is_bvid {
+                format!(
+                    "https://api.bilibili.com/x/player/playurl?bvid={vid}&cid={cid}&qn={qn}&fnval=4048&fnver=0&fourk=1{look_suffix}"
+                )
+            } else {
+                format!(
+                    "https://api.bilibili.com/x/player/playurl?avid={vid}&cid={cid}&qn={qn}&fnval=4048&fnver=0&fourk=1{look_suffix}"
+                )
+            };
+            if let Some(j) =
+                request_bili_playurl(&state.http, &legacy_url, &page_ref, merged_cookie.as_deref()).await
+            {
+                consider(&mut best_json, j);
+            }
+            let (cur_h, cur_avc, _) = best_json.as_ref().map(dash_quality_score).unwrap_or((0, false, 0));
+            if cur_h >= if has_auth { 2160 } else { 1080 } && cur_avc {
+                break;
             }
         }
     }
@@ -1709,7 +1937,20 @@ async fn fetch_bilibili_dash_mpd(
     );
 
     let mpd_url = register_proxy_mpd(state, port, mpd_xml, Some(a_proxy_u));
-    let label = if max_h > 0 {
+    let top_rid: u64 = chosen_videos
+        .iter()
+        .max_by_key(|v| (v.height, v.bandwidth))
+        .and_then(|v| v.id.split('-').nth(1)?.parse::<u64>().ok())
+        .unwrap_or(0);
+    let label = if max_h >= 4320 || top_rid == 127 {
+        "8K DASH".to_string()
+    } else if max_h >= 2160 || top_rid == 120 {
+        "4K DASH".to_string()
+    } else if top_rid == 116 {
+        "1080P60 DASH".to_string()
+    } else if top_rid == 112 {
+        "1080P 高码率 DASH".to_string()
+    } else if max_h > 0 {
         format!("{max_h}P DASH 高清")
     } else {
         "DASH 高清".to_string()
@@ -1724,6 +1965,8 @@ pub async fn parse_bilibili_video(
     input: String,
     custom_yt_dlp: Option<String>,
     custom_ffmpeg: Option<String>,
+    cookies_browser: Option<String>,
+    cookies_file: Option<String>,
 ) -> Result<BilibiliVideoInfo, String> {
     let normalized = normalize_bilibili_input(&input)?;
     let ff = locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), None);
@@ -1733,32 +1976,70 @@ pub async fn parse_bilibili_video(
     let has_ffmpeg = ff.is_some()
         || locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), yt_dlp.parent()).is_some();
 
+    let browser_opt = validate_cookie_browser(cookies_browser.as_deref());
+    let file_opt = if browser_opt.is_some() {
+        resolve_cookies_file(cookies_file.as_deref()).filter(|_| {
+            cookies_file
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        })
+    } else {
+        resolve_cookies_file(cookies_file.as_deref())
+    };
+
     let url_clone = normalized.clone();
     let yt_clone = yt_dlp.clone();
-    let raw_json = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let mut cmd = Command::new(&yt_clone);
-        cmd.env("PYTHONUTF8", "1")
-            .env("PYTHONIOENCODING", "utf-8")
-            .args(["-J", "--no-playlist", "--no-warnings", "--"])
-            .arg(&url_clone)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        configure_hidden_command(&mut cmd);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("启动 yt-dlp 失败: {e}"))?;
-        if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(if err.is_empty() {
-                "解析失败，请确认该视频为公开可访问内容".to_string()
-            } else {
-                format!("解析失败：{err}")
-            });
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    })
-    .await
-    .map_err(|e| format!("解析任务异常: {e}"))??;
+    let file_clone = file_opt.clone();
+    let (raw_json, extracted_auth_cookie) =
+        tokio::task::spawn_blocking(move || -> Result<(String, Option<String>), String> {
+            let mut cmd = Command::new(&yt_clone);
+            cmd.env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8")
+                .args(["-J", "--no-playlist", "--no-warnings"]);
+
+            let mut tmp_guard: Option<TempFileGuard> = None;
+            let mut auth_cookie = file_clone.as_deref().and_then(parse_netscape_bili_cookies);
+
+            if let Some(ref fpath) = file_clone {
+                cmd.arg("--cookies").arg(fpath);
+            } else if let Some(browser) = browser_opt {
+                cmd.arg("--cookies-from-browser").arg(browser);
+                // Export to an ephemeral temp file only long enough to read .bilibili.com cookies into memory
+                let seq = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let tmp_path = env::temp_dir()
+                    .join(format!("purereel_ck_{}_{}.txt", std::process::id(), seq));
+                cmd.arg("--cookies").arg(&tmp_path);
+                tmp_guard = Some(TempFileGuard(tmp_path));
+            }
+
+            cmd.arg("--")
+                .arg(&url_clone)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            configure_hidden_command(&mut cmd);
+            let output = cmd
+                .output()
+                .map_err(|e| format!("启动 yt-dlp 失败: {e}"))?;
+            if let Some(ref guard) = tmp_guard {
+                if auth_cookie.is_none() && guard.0.is_file() {
+                    auth_cookie = parse_netscape_bili_cookies(&guard.0);
+                }
+            }
+            drop(tmp_guard);
+            if !output.status.success() {
+                let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let hint = cookie_error_hint(browser_opt, &err);
+                return Err(if err.is_empty() {
+                    format!("解析失败，请确认该视频为公开可访问内容{hint}")
+                } else {
+                    format!("解析失败：{err}{hint}")
+                });
+            }
+            Ok((String::from_utf8_lossy(&output.stdout).to_string(), auth_cookie))
+        })
+        .await
+        .map_err(|e| format!("解析任务异常: {e}"))??;
 
     let json: Value =
         serde_json::from_str(&raw_json).map_err(|e| format!("解析返回数据异常: {e}"))?;
@@ -1937,7 +2218,16 @@ pub async fn parse_bilibili_video(
         .and_then(|v| v.as_str())
         .unwrap_or(&normalized);
 
-    let (stream_url, stream_label) = match fetch_bilibili_dash_mpd(&state, port, &id, page_url, duration).await {
+    let (stream_url, stream_label) = match fetch_bilibili_dash_mpd(
+        &state,
+        port,
+        &id,
+        page_url,
+        duration,
+        extracted_auth_cookie.as_deref(),
+    )
+    .await
+    {
         Some((mpd_url, label)) => (Some(mpd_url), Some(label)),
         None => {
             // Priority 2: Direct muxed stream reported by yt-dlp
@@ -2053,6 +2343,8 @@ pub fn start_bilibili_download(
     output_dir: Option<String>,
     custom_yt_dlp: Option<String>,
     custom_ffmpeg: Option<String>,
+    cookies_browser: Option<String>,
+    cookies_file: Option<String>,
 ) -> Result<(), String> {
     let normalized = normalize_bilibili_input(&input)?;
     let ffmpeg_initial = locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), None);
@@ -2061,6 +2353,17 @@ pub fn start_bilibili_download(
         .ok_or_else(|| "未检测到 yt-dlp，请先配置外置工具路径".to_string())?;
     let ffmpeg = ffmpeg_initial
         .or_else(|| locate_tool_with_hint("ffmpeg", custom_ffmpeg.as_deref(), yt_dlp.parent()));
+    let browser_opt = validate_cookie_browser(cookies_browser.as_deref());
+    let file_opt = if browser_opt.is_some() {
+        resolve_cookies_file(cookies_file.as_deref()).filter(|_| {
+            cookies_file
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        })
+    } else {
+        resolve_cookies_file(cookies_file.as_deref())
+    };
 
     let out_dir = match output_dir {
         Some(ref s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
@@ -2102,6 +2405,7 @@ pub fn start_bilibili_download(
             .arg("--no-simulate")
             .arg("--print")
             .arg("after_move:__PR_FILE__:%(filepath)s");
+        apply_yt_dlp_cookie_args(&mut cmd, browser_opt, file_opt.as_deref());
         let audio_only_fmt: Option<&str> = match chosen_fmt.as_str() {
             "audio:m4a" => Some("m4a"),
             "audio:mp3" => Some("mp3"),

@@ -27,6 +27,7 @@ export function useMediaEngine(
 
   const hlsRef = useRef<HlsType | null>(null);
   const dashRef = useRef<DashJsType.MediaPlayerClass | null>(null);
+  const dashRepIdMapRef = useRef<Map<number, string>>(new Map());
   const mpegtsRef = useRef<MpegtsType.Player | null>(null);
   const resumeRef = useRef<number | undefined>(resumeTime);
   const onResumedRef = useRef(onResumed);
@@ -49,6 +50,7 @@ export function useMediaEngine(
       }
       dashRef.current = null;
     }
+    dashRepIdMapRef.current.clear();
     if (mpegtsRef.current) {
       try {
         mpegtsRef.current.pause();
@@ -205,11 +207,13 @@ export function useMediaEngine(
             player.updateSettings({
               streaming: {
                 abr: {
+                  limitBitrateByPortal: false,
+                  usePixelRatioInLimitBitrateByPortal: false,
                   initialBitrate: {
-                    video: 8000,
+                    video: 50000,
                   },
                   autoSwitchBitrate: {
-                    video: true,
+                    video: false,
                     audio: false,
                   },
                 },
@@ -229,15 +233,48 @@ export function useMediaEngine(
               applyResume();
               try {
                 const list = player.getRepresentationsByType('video') || [];
+                const repMap = new Map<number, string>();
                 const mapped = list
-                  .map((rep, idx) => ({
-                    index: idx,
-                    label: rep.height ? `${rep.height}p` : `${Math.round((rep.bandwidth || 0) / 1000)} kbps`,
-                    height: rep.height,
-                    bitrate: rep.bandwidth,
+                  .map((rep, idx) => {
+                    const repIndex = typeof rep.index === 'number' ? rep.index : idx;
+                    if (rep.id) {
+                      repMap.set(repIndex, rep.id);
+                    }
+                    const bitrate = rep.bandwidth || 0;
+                    const baseLabel = rep.height
+                      ? `${rep.height}p`
+                      : `${Math.round(bitrate / 1000)} kbps`;
+                    return {
+                      index: repIndex,
+                      id: rep.id,
+                      label: baseLabel,
+                      height: rep.height,
+                      bitrate,
+                    };
+                  })
+                  .sort(
+                    (a, b) =>
+                      (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0)
+                  );
+                dashRepIdMapRef.current = repMap;
+                setQualities(
+                  mapped.map(({index, label, height, bitrate}) => ({
+                    index,
+                    label,
+                    height,
+                    bitrate,
                   }))
-                  .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
-                setQualities(mapped);
+                );
+                if (mapped.length > 0) {
+                  const best = mapped[0];
+                  const curRep = player.getCurrentRepresentationForType('video');
+                  if (best.id && curRep?.id !== best.id) {
+                    player.setRepresentationForTypeById('video', best.id, true);
+                  } else if (!best.id) {
+                    player.setRepresentationForTypeByIndex('video', best.index, true);
+                  }
+                  setActiveQuality(best.index);
+                }
               } catch {
                 // ignore
               }
@@ -354,7 +391,12 @@ export function useMediaEngine(
           dashRef.current.updateSettings({
             streaming: {abr: {autoSwitchBitrate: {video: false}}},
           });
-          dashRef.current.setRepresentationForTypeByIndex('video', index);
+          const repId = dashRepIdMapRef.current.get(index);
+          if (repId) {
+            dashRef.current.setRepresentationForTypeById('video', repId, true);
+          } else {
+            dashRef.current.setRepresentationForTypeByIndex('video', index, true);
+          }
         }
       } catch {
         // ignore

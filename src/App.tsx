@@ -917,11 +917,28 @@ export default function App() {
         biliRefreshingRef.current.add(activeItemId);
         showToast('正在重新连接 B 站片源…');
         try {
-          const toolPrefs = loadJson<{customYtDlp?: string; customFfmpeg?: string}>(BILI_TOOLS_KEY, {});
+          const toolPrefs = loadJson<{
+            customYtDlp?: string;
+            customFfmpeg?: string;
+            cookiesSource?: string;
+            cookiesFile?: string;
+          }>(BILI_TOOLS_KEY, {});
+          const cookiesBrowser =
+            toolPrefs.cookiesSource === 'firefox' ||
+            toolPrefs.cookiesSource === 'edge' ||
+            toolPrefs.cookiesSource === 'chrome'
+              ? toolPrefs.cookiesSource
+              : undefined;
+          const cookiesFile =
+            toolPrefs.cookiesSource === 'cookies_file' && toolPrefs.cookiesFile?.trim()
+              ? toolPrefs.cookiesFile.trim()
+              : undefined;
           const info = await parseBilibiliVideo(
             activeItemSourceUrl,
             toolPrefs.customYtDlp,
-            toolPrefs.customFfmpeg
+            toolPrefs.customFfmpeg,
+            cookiesBrowser,
+            cookiesFile
           );
           const freshUrl = info.streamUrl || '';
           const isDash = freshUrl.includes('/mpd/');
@@ -2778,14 +2795,28 @@ export default function App() {
       try {
         if (isBiliUrl(cleaned)) {
           showToast(autoPlay ? '正在从浏览器接收并播放 B 站视频…' : '正在从浏览器接收 B 站视频…');
-          const toolPrefs = loadJson<{customYtDlp?: string; customFfmpeg?: string}>(
-            BILI_TOOLS_KEY,
-            {}
-          );
+          const toolPrefs = loadJson<{
+            customYtDlp?: string;
+            customFfmpeg?: string;
+            cookiesSource?: string;
+            cookiesFile?: string;
+          }>(BILI_TOOLS_KEY, {});
+          const cookiesBrowser =
+            toolPrefs.cookiesSource === 'firefox' ||
+            toolPrefs.cookiesSource === 'edge' ||
+            toolPrefs.cookiesSource === 'chrome'
+              ? toolPrefs.cookiesSource
+              : undefined;
+          const cookiesFile =
+            toolPrefs.cookiesSource === 'cookies_file' && toolPrefs.cookiesFile?.trim()
+              ? toolPrefs.cookiesFile.trim()
+              : undefined;
           const info = await parseBilibiliVideo(
             cleaned,
             toolPrefs.customYtDlp,
-            toolPrefs.customFfmpeg
+            toolPrefs.customFfmpeg,
+            cookiesBrowser,
+            cookiesFile
           );
           const freshUrl = info.streamUrl || '';
           const permanentUrl = info.inputUrl || cleaned;
@@ -2962,6 +2993,8 @@ export default function App() {
       outputDir?: string;
       customYtDlp?: string;
       customFfmpeg?: string;
+      cookiesBrowser?: string;
+      cookiesFile?: string;
       subtitle?: SubtitleTrack;
     }): Promise<string> => {
       const taskId = `bili-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -2990,6 +3023,8 @@ export default function App() {
           outputDir: params.outputDir,
           customYtDlp: params.customYtDlp,
           customFfmpeg: params.customFfmpeg,
+          cookiesBrowser: params.cookiesBrowser,
+          cookiesFile: params.cookiesFile,
         });
         return taskId;
       } catch (err) {
@@ -3078,7 +3113,19 @@ export default function App() {
           customYtDlp?: string;
           customFfmpeg?: string;
           downloadDir?: string;
+          cookiesSource?: string;
+          cookiesFile?: string;
         }>(BILI_TOOLS_KEY, {});
+        const cookiesBrowser =
+          toolPrefs.cookiesSource === 'firefox' ||
+          toolPrefs.cookiesSource === 'edge' ||
+          toolPrefs.cookiesSource === 'chrome'
+            ? toolPrefs.cookiesSource
+            : undefined;
+        const cookiesFile =
+          toolPrefs.cookiesSource === 'cookies_file' && toolPrefs.cookiesFile?.trim()
+            ? toolPrefs.cookiesFile.trim()
+            : undefined;
         try {
           await handleStartBiliDownload({
             inputUrl: item.sourceUrl,
@@ -3088,6 +3135,8 @@ export default function App() {
             outputDir: toolPrefs.downloadDir,
             customYtDlp: toolPrefs.customYtDlp,
             customFfmpeg: toolPrefs.customFfmpeg,
+            cookiesBrowser,
+            cookiesFile,
             subtitle: item.subtitles[0],
           });
           showToast(`已加入后台下载：${item.title}（右上角「下载」查看）`);
