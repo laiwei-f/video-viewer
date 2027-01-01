@@ -4,8 +4,7 @@ export interface ExtractedVideoMeta {
   resolution?: string;
 }
 
-const MAX_WIDTH = 480;
-const JPEG_QUALITY = 0.72;
+const COVER_QUALITY = 0.55;
 const TIMEOUT_MS = 6500;
 
 function isMostlyDarkFrame(ctx: CanvasRenderingContext2D, width: number, height: number): boolean {
@@ -79,9 +78,8 @@ export function extractVideoCover(src: string): Promise<ExtractedVideoMeta> {
       const vh = video.videoHeight;
       if (!vw || !vh) return undefined;
 
-      const scale = Math.min(1, MAX_WIDTH / vw);
-      const cw = Math.max(1, Math.round(vw * scale));
-      const ch = Math.max(1, Math.round(vh * scale));
+      const cw = vw;
+      const ch = vh;
       const canvas = document.createElement('canvas');
       canvas.width = cw;
       canvas.height = ch;
@@ -95,7 +93,11 @@ export function extractVideoCover(src: string): Promise<ExtractedVideoMeta> {
           video.currentTime = Math.min(duration * 0.25, 22);
           return undefined;
         }
-        return canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+        const webpUrl = canvas.toDataURL('image/webp', COVER_QUALITY);
+        if (webpUrl.startsWith('data:image/webp')) {
+          return webpUrl;
+        }
+        return canvas.toDataURL('image/jpeg', COVER_QUALITY);
       } catch {
         // Canvas tainted by cross-origin resource without CORS headers
         return undefined;

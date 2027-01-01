@@ -48,6 +48,16 @@ export interface QualityLevel {
   bitrate?: number;
 }
 
+export type LibrarySortMode =
+  | 'addedDesc'
+  | 'addedAsc'
+  | 'titleAsc'
+  | 'titleDesc'
+  | 'durationDesc'
+  | 'durationAsc'
+  | 'sizeDesc'
+  | 'progressDesc';
+
 export interface VideoItem {
   id: string;
   title: string;
@@ -55,6 +65,18 @@ export interface VideoItem {
   src: string;
   /** Real filesystem path in Tauri desktop app (zero-copy reference) */
   localPath?: string;
+  /** Permanent source webpage URL (e.g. Bilibili video URL) so streams can be re-parsed after restart */
+  sourceUrl?: string;
+  /** True if imported via Bilibili parser */
+  isBilibili?: boolean;
+  /** Permanent remote thumbnail URL for re-display when local proxy port changes */
+  remoteCoverUrl?: string;
+  /** Relative filename inside <exe_dir>/data/covers/ (compressed WebP thumbnail) */
+  localCoverPath?: string;
+  /** User-defined tags for multi-tag filtering & search */
+  tags?: string[];
+  /** User-defined remark / note */
+  note?: string;
   /** Stable signature key used to persist & restore playback progress */
   progressKey?: string;
   /** Browser-only: true if this item came from a previous session and needs re-selection/permission to play */
@@ -114,7 +136,9 @@ export interface PlaybackPreferences {
   subtitleStyle: SubtitleStyle;
   playlistOpen: boolean;
   libraryCardWidth: number;
+  librarySort?: LibrarySortMode;
   theme?: 'dark' | 'paper';
+  heatmapMode?: 'heatmap' | 'waveform';
 }
 
 export interface VideoMarker {
@@ -161,4 +185,4 @@ export interface DownloadTask {
   subtitle?: SubtitleTrack;
 }
 
-export type AppSection = 'cinema' | 'library' | 'records' | 'offline' | 'formats';
+export type AppSection = 'cinema' | 'library' | 'records' | 'formats';

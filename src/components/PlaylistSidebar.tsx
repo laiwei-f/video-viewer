@@ -26,7 +26,6 @@ interface PlaylistSidebarProps {
   items: VideoItem[];
   activeId: string | null;
   progressMap: Record<string, SavedProgressEntry>;
-  cachedIds: Set<string>;
   markers: VideoMarker[];
   currentTime: number;
   pendingRangeStart: number | null;
@@ -50,7 +49,6 @@ export const PlaylistSidebar: React.FC<PlaylistSidebarProps> = React.memo(({
   items,
   activeId,
   progressMap,
-  cachedIds,
   markers,
   currentTime,
   pendingRangeStart,
@@ -130,7 +128,7 @@ export const PlaylistSidebar: React.FC<PlaylistSidebarProps> = React.memo(({
         const files = Array.from(e.dataTransfer.files || []);
         if (files.length > 0) onDropFiles(files);
       }}
-      className={`flex flex-col rounded-2xl border bg-[#111317] overflow-hidden transition-colors lg:h-[calc(100vh-116px)] lg:min-h-[460px] lg:max-h-[760px] lg:sticky lg:top-[76px] ${
+      className={`flex flex-col rounded-2xl border bg-[#111317] overflow-hidden transition-colors lg:h-[calc(100vh-100px)] lg:min-h-[460px] lg:sticky lg:top-[76px] ${
         isDragOver ? 'border-[#E5A93C] bg-[#E5A93C]/[0.05]' : 'border-white/8'
       }`}
     >
@@ -213,10 +211,10 @@ export const PlaylistSidebar: React.FC<PlaylistSidebarProps> = React.memo(({
             ) : (
               items.map((item) => {
                 const isActive = item.id === activeId;
-                const isCached = cachedIds.has(item.id);
                 const {pos, dur, pct} = getProgress(item);
-                const posterKey = `${item.id}:${item.poster || ''}`;
-                const showFallback = !item.poster || brokenPosters[posterKey];
+                const posterSrc = item.poster || item.remoteCoverUrl;
+                const posterKey = `${item.id}:${posterSrc || ''}`;
+                const showFallback = !posterSrc || brokenPosters[posterKey];
                 const hasResume = pos >= 2 && (dur === 0 || pos < dur - 2);
 
                 return (
@@ -245,7 +243,7 @@ export const PlaylistSidebar: React.FC<PlaylistSidebarProps> = React.memo(({
                     >
                       {!showFallback ? (
                         <img
-                          src={item.poster}
+                          src={posterSrc}
                           alt={item.title}
                           referrerPolicy="no-referrer"
                           onError={() => setBrokenPosters((prev) => ({...prev, [posterKey]: true}))}
@@ -309,8 +307,6 @@ export const PlaylistSidebar: React.FC<PlaylistSidebarProps> = React.memo(({
                         <div className="mt-0.5 truncate text-[11px] text-[#6B7280]" title={item.localPath}>
                           本地引用 · 不占空间
                         </div>
-                      ) : isCached ? (
-                        <div className="mt-0.5 text-[11px] text-[#6B7280]">已离线缓存</div>
                       ) : item.sourceKind === 'sample' ? (
                         <div className="mt-0.5 text-[11px] text-[#6B7280]">示例视频</div>
                       ) : null}

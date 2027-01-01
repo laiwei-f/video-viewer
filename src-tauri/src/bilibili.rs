@@ -5,14 +5,14 @@ use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 #[cfg(windows)]
@@ -36,7 +36,11 @@ struct ProxyInner {
     targets: HashMap<String, ProxyTarget>,
     target_order: VecDeque<String>,
     mpds: HashMap<String, String>,
+    mpd_audio_urls: HashMap<String, String>,
     mpd_order: VecDeque<String>,
+    local_files: HashMap<String, PathBuf>,
+    local_paths_rev: HashMap<String, String>,
+    local_order: VecDeque<String>,
 }
 
 #[derive(Clone)]
@@ -92,6 +96,7 @@ pub struct BilibiliVideoInfo {
     pub uploader: Option<String>,
     pub duration: Option<f64>,
     pub cover_url: Option<String>,
+    pub raw_cover_url: Option<String>,
     pub stream_url: Option<String>,
     pub stream_label: Option<String>,
     pub formats: Vec<BilibiliQualityOption>,
@@ -143,7 +148,7 @@ fn configure_hidden_command(cmd: &mut Command) {
     }
 }
 
-fn app_executable_dir() -> PathBuf {
+pub(crate) fn app_executable_dir() -> PathBuf {
     env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -494,20 +499,199 @@ fn register_proxy_target(state: &BilibiliState, port: u16, url: String, fallback
     format!("http://127.0.0.1:{port}/stream/{token}")
 }
 
-fn register_proxy_mpd(state: &BilibiliState, port: u16, mpd_xml: String) -> String {
+fn register_proxy_mpd(
+    state: &BilibiliState,
+    port: u16,
+    mpd_xml: String,
+    audio_proxy_url: Option<String>,
+) -> String {
     let token = new_token();
     if let Ok(mut inner) = state.proxy.lock() {
         while inner.mpds.len() >= 48 {
             if let Some(oldest) = inner.mpd_order.pop_front() {
                 inner.mpds.remove(&oldest);
+                inner.mpd_audio_urls.remove(&oldest);
             } else {
                 break;
             }
         }
         inner.mpd_order.push_back(token.clone());
         inner.mpds.insert(token.clone(), mpd_xml);
+        if let Some(au) = audio_proxy_url {
+            inner.mpd_audio_urls.insert(token.clone(), au);
+        }
     }
     format!("http://127.0.0.1:{port}/mpd/{token}.mpd")
+}
+
+fn guess_video_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4") | Some("m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("mov") => "video/quicktime",
+        Some("ts") | Some("m2ts") | Some("mts") => "video/mp2t",
+        Some("flv") => "video/x-flv",
+        Some("ogv") | Some("ogg") => "video/ogg",
+        Some("avi") => "video/x-msvideo",
+        _ => "application/octet-stream",
+    }
+}
+
+fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?.trim();
+    // Single byte range only (ignore multi-range lists)
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let len = suffix.min(total);
+        return Some((total - len, total - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end: u64 = if end_s.is_empty() {
+        total - 1
+    } else {
+        end_s.parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+const LOCAL_STREAM_CHUNK_BYTES: usize = 128 * 1024;
+
+async fn serve_local_file(
+    stream: &mut TcpStream,
+    file_path: &Path,
+    method: &str,
+    range_header: Option<&str>,
+) -> Result<(), std::io::Error> {
+    let mut file = match tokio::fs::File::open(file_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            return write_simple_response(stream, "404 Not Found", "text/plain", b"file not found")
+                .await;
+        }
+    };
+    let meta = match file.metadata().await {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return write_simple_response(stream, "404 Not Found", "text/plain", b"file not found")
+                .await;
+        }
+    };
+    let total = meta.len();
+    let mime = guess_video_mime(file_path);
+
+    let (status, start, end) = if let Some(raw_range) = range_header {
+        match parse_byte_range(raw_range, total) {
+            Some((s, e)) => ("206 Partial Content", s, e),
+            None => {
+                let header = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(header.as_bytes()).await?;
+                return stream.flush().await;
+            }
+        }
+    } else if total == 0 {
+        ("200 OK", 0, 0)
+    } else {
+        ("200 OK", 0, total - 1)
+    };
+
+    let content_length = if total == 0 { 0 } else { end - start + 1 };
+    let mut header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {content_length}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nCache-Control: no-store\r\nConnection: close\r\n"
+    );
+    if status == "206 Partial Content" {
+        header.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+    }
+    header.push_str("\r\n");
+
+    stream.write_all(header.as_bytes()).await?;
+    if method == "HEAD" || content_length == 0 {
+        return stream.flush().await;
+    }
+
+    if start > 0 {
+        file.seek(SeekFrom::Start(start)).await?;
+    }
+    let mut remaining = content_length;
+    let mut buf = vec![0u8; LOCAL_STREAM_CHUNK_BYTES.min(remaining.max(1) as usize)];
+    while remaining > 0 {
+        let to_read = (buf.len() as u64).min(remaining) as usize;
+        let n = file.read(&mut buf[..to_read]).await?;
+        if n == 0 {
+            break;
+        }
+        if stream.write_all(&buf[..n]).await.is_err() {
+            break;
+        }
+        remaining -= n as u64;
+    }
+    let _ = stream.flush().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn register_local_stream_url(
+    state: State<'_, BilibiliState>,
+    path: String,
+) -> Result<String, String> {
+    let pb = PathBuf::from(&path);
+    if !pb.is_file() {
+        return Err("本地视频文件不存在或无法访问".to_string());
+    }
+    let port = ensure_proxy_port(&state).await?;
+    let ext = pb
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "mp4".to_string());
+
+    let mut inner = state.proxy.lock().map_err(|_| "proxy lock error")?;
+    let norm = path.replace('\\', "/").to_lowercase();
+    if let Some(existing_token) = inner.local_paths_rev.get(&norm) {
+        if inner.local_files.contains_key(existing_token) {
+            return Ok(format!("http://127.0.0.1:{port}/local/{existing_token}.{ext}"));
+        }
+    }
+
+    let token = new_token();
+    while inner.local_files.len() >= 120 {
+        if let Some(oldest) = inner.local_order.pop_front() {
+            if let Some(old_path) = inner.local_files.remove(&oldest) {
+                let old_norm = old_path.to_string_lossy().replace('\\', "/").to_lowercase();
+                inner.local_paths_rev.remove(&old_norm);
+            }
+        } else {
+            break;
+        }
+    }
+    inner.local_order.push_back(token.clone());
+    inner.local_paths_rev.insert(norm, token.clone());
+    inner.local_files.insert(token.clone(), pb);
+    Ok(format!("http://127.0.0.1:{port}/local/{token}.{ext}"))
 }
 
 async fn write_simple_response(
@@ -587,6 +771,21 @@ async fn handle_proxy_connection(
                 stream.write_all(payload).await?;
             }
             stream.flush().await?;
+        } else {
+            write_simple_response(&mut stream, "404 Not Found", "text/plain", b"not found").await?;
+        }
+        return Ok(());
+    }
+
+    if let Some(rest) = path.strip_prefix("/local/") {
+        let bare = rest.split('?').next().unwrap_or("");
+        let token = bare.split('.').next().unwrap_or("");
+        let file_path = proxy
+            .lock()
+            .ok()
+            .and_then(|inner| inner.local_files.get(token).cloned());
+        if let Some(fp) = file_path {
+            let _ = serve_local_file(&mut stream, &fp, &method, range_header.as_deref()).await;
         } else {
             write_simple_response(&mut stream, "404 Not Found", "text/plain", b"not found").await?;
         }
@@ -1509,7 +1708,7 @@ async fn fetch_bilibili_dash_mpd(
         xml_escape_attr(&a_init),
     );
 
-    let mpd_url = register_proxy_mpd(state, port, mpd_xml);
+    let mpd_url = register_proxy_mpd(state, port, mpd_xml, Some(a_proxy_u));
     let label = if max_h > 0 {
         format!("{max_h}P DASH 高清")
     } else {
@@ -1773,6 +1972,16 @@ pub async fn parse_bilibili_video(
         }
     };
 
+    let raw_cover_url = raw_cover
+        .clone()
+        .filter(|u| is_allowed_media_url(u))
+        .map(|u| {
+            if let Some(rest) = u.strip_prefix("http://") {
+                format!("https://{rest}")
+            } else {
+                u
+            }
+        });
     let cover_url = raw_cover
         .filter(|u| is_allowed_media_url(u))
         .map(|u| register_proxy_target(&state, port, u, "image/jpeg"));
@@ -1784,11 +1993,55 @@ pub async fn parse_bilibili_video(
         uploader,
         duration,
         cover_url,
+        raw_cover_url,
         stream_url,
         stream_label,
         formats: formats_out,
         has_ffmpeg,
     })
+}
+
+const MAX_COVER_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+#[tauri::command]
+pub async fn fetch_cover_bytes(
+    state: tauri::State<'_, BilibiliState>,
+    url: String,
+) -> Result<Vec<u8>, String> {
+    let trimmed = url.trim();
+    if !is_allowed_media_url(trimmed) {
+        return Err("不支持的封面图片地址".to_string());
+    }
+    let target = if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        trimmed.to_string()
+    };
+    let resp = state
+        .http
+        .get(&target)
+        .header("Referer", BILI_REFERER)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("下载封面失败: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("下载封面失败: HTTP {}", resp.status()));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_COVER_DOWNLOAD_BYTES as u64 {
+            return Err("封面图片体积过大".to_string());
+        }
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("读取封面内容失败: {e}"))?;
+    if bytes.is_empty() || bytes.len() > MAX_COVER_DOWNLOAD_BYTES {
+        return Err("封面图片数据无效".to_string());
+    }
+    Ok(bytes.to_vec())
 }
 
 #[tauri::command]
@@ -2244,4 +2497,260 @@ pub fn extract_audio(
     });
 
     Ok(())
+}
+
+static HEATMAP_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn resolve_mpd_audio_proxy_url(state: &BilibiliState, target: &str) -> Option<String> {
+    if !target.starts_with("http://127.0.0.1:") {
+        return None;
+    }
+    let idx = target.find("/mpd/")?;
+    let rest = &target[idx + 5..];
+    let token = rest
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .strip_suffix(".mpd")
+        .unwrap_or("");
+    if token.is_empty() {
+        return None;
+    }
+    state
+        .proxy
+        .lock()
+        .ok()
+        .and_then(|inner| inner.mpd_audio_urls.get(token).cloned())
+}
+
+fn build_heatmap_bins(frames: &[f32], bin_count: usize) -> Vec<u8> {
+    if frames.is_empty() || bin_count == 0 {
+        return Vec::new();
+    }
+    let n = frames.len();
+    let mut raw = vec![0.0_f32; bin_count];
+    for i in 0..bin_count {
+        let start = (i * n) / bin_count;
+        let mut end = ((i + 1) * n) / bin_count;
+        if end <= start {
+            end = (start + 1).min(n);
+        }
+        let mut sum_sq = 0.0_f32;
+        let mut peak = 0.0_f32;
+        let mut cnt = 0usize;
+        for &v in &frames[start..end] {
+            sum_sq += v * v;
+            if v > peak {
+                peak = v;
+            }
+            cnt += 1;
+        }
+        let rms = if cnt > 0 {
+            (sum_sq / cnt as f32).sqrt()
+        } else {
+            0.0
+        };
+        raw[i] = rms * 0.65 + peak * 0.35;
+    }
+
+    // Gentle 3-tap smoothing so transitions read as a natural heatmap band
+    let mut smooth = vec![0.0_f32; bin_count];
+    for i in 0..bin_count {
+        let prev = raw[i.saturating_sub(1)];
+        let curr = raw[i];
+        let next = raw[(i + 1).min(bin_count - 1)];
+        smooth[i] = prev * 0.2 + curr * 0.6 + next * 0.2;
+    }
+
+    let mut sorted = smooth.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p5_idx = ((sorted.len() as f32) * 0.05) as usize;
+    let p97_idx = (((sorted.len() as f32) * 0.97) as usize).min(sorted.len() - 1);
+    let low = sorted[p5_idx];
+    let mut high = sorted[p97_idx];
+    if high - low < 1e-4 {
+        let min_v = sorted[0];
+        let max_v = sorted[sorted.len() - 1];
+        if max_v - min_v < 1e-5 {
+            return Vec::new();
+        }
+        high = max_v;
+        let span = (high - min_v).max(1e-5);
+        return smooth
+            .into_iter()
+            .map(|v| (((v - min_v) / span).clamp(0.0, 1.0).powf(0.85) * 100.0).round() as u8)
+            .collect();
+    }
+
+    let span = high - low;
+    smooth
+        .into_iter()
+        .map(|v| {
+            let norm = ((v - low) / span).clamp(0.0, 1.0).powf(0.85);
+            (norm * 100.0).round() as u8
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn analyze_audio_heatmap(
+    state: State<'_, BilibiliState>,
+    target: String,
+    bins: Option<u32>,
+    custom_ffmpeg: Option<String>,
+) -> Result<Vec<u8>, String> {
+    let trimmed = target.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Prefer Bilibili DASH audio-only proxy stream instead of fetching the MPD/video track
+    let effective_target =
+        resolve_mpd_audio_proxy_url(&state, &trimmed).unwrap_or(trimmed);
+    let is_remote_http = (effective_target.starts_with("http://")
+        || effective_target.starts_with("https://"))
+        && !effective_target.starts_with("http://127.0.0.1:");
+
+    let bin_count = bins.unwrap_or(140).clamp(60, 200) as usize;
+    let ffmpeg = locate_tool("ffmpeg", custom_ffmpeg.as_deref())
+        .ok_or_else(|| "未检测到 ffmpeg".to_string())?;
+
+    let my_gen = HEATMAP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
+    tokio::task::spawn_blocking(move || {
+        if HEATMAP_GEN.load(Ordering::Relaxed) != my_gen {
+            return Ok(Vec::new());
+        }
+
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-nostdin");
+        if is_remote_http {
+            cmd.arg("-rw_timeout")
+                .arg("15000000")
+                .arg("-user_agent")
+                .arg(BILI_USER_AGENT);
+        }
+        cmd.arg("-i")
+            .arg(&effective_target)
+            .arg("-vn")
+            .arg("-sn")
+            .arg("-dn")
+            .arg("-ac")
+            .arg("1")
+            .arg("-ar")
+            .arg("4000")
+            .arg("-f")
+            .arg("s16le")
+            .arg("-");
+        cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+        configure_hidden_command(&mut cmd);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return Err(format!("启动音频分析失败: {e}")),
+        };
+
+        let Some(mut stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Vec::new());
+        };
+
+        // 0.25s base RMS window at 4kHz mono (1000 samples); dynamically merge pairs above 4096 frames
+        let mut frame_samples: u64 = 1000;
+        let mut frames: Vec<f32> = Vec::with_capacity(512);
+        let mut acc_sq: f64 = 0.0;
+        let mut acc_count: u64 = 0;
+        let mut total_samples: u64 = 0;
+        let max_samples: u64 = 6 * 3600 * 4000; // cap at 6 hours
+
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut carry: Option<u8> = None;
+        let mut aborted = false;
+
+        loop {
+            if HEATMAP_GEN.load(Ordering::Relaxed) != my_gen {
+                aborted = true;
+                break;
+            }
+            let n = match stdout.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+
+            let mut idx = 0usize;
+            if let Some(prev_b) = carry.take() {
+                if n > 0 {
+                    let s = i16::from_le_bytes([prev_b, buf[0]]) as f64 / 32768.0;
+                    acc_sq += s * s;
+                    acc_count += 1;
+                    total_samples += 1;
+                    idx = 1;
+                }
+            }
+
+            while idx + 1 < n {
+                let s = i16::from_le_bytes([buf[idx], buf[idx + 1]]) as f64 / 32768.0;
+                acc_sq += s * s;
+                acc_count += 1;
+                total_samples += 1;
+                idx += 2;
+
+                if acc_count >= frame_samples {
+                    let rms = (acc_sq / acc_count as f64).sqrt() as f32;
+                    frames.push(rms);
+                    acc_sq = 0.0;
+                    acc_count = 0;
+                    if frames.len() >= 4096 {
+                        let mut merged = Vec::with_capacity(frames.len() / 2 + 1);
+                        let mut j = 0;
+                        while j + 1 < frames.len() {
+                            let a = frames[j];
+                            let b = frames[j + 1];
+                            merged.push(((a * a + b * b) * 0.5).sqrt());
+                            j += 2;
+                        }
+                        if j < frames.len() {
+                            merged.push(frames[j]);
+                        }
+                        frames = merged;
+                        frame_samples *= 2;
+                    }
+                }
+
+                if total_samples >= max_samples {
+                    break;
+                }
+            }
+
+            if idx < n {
+                carry = Some(buf[idx]);
+            }
+            if total_samples >= max_samples {
+                break;
+            }
+        }
+
+        if aborted || total_samples >= max_samples {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+
+        if aborted || HEATMAP_GEN.load(Ordering::Relaxed) != my_gen {
+            return Ok(Vec::new());
+        }
+        if acc_count > 0 {
+            frames.push((acc_sq / acc_count as f64).sqrt() as f32);
+        }
+        if frames.len() < 4 {
+            return Ok(Vec::new());
+        }
+        Ok(build_heatmap_bins(&frames, bin_count))
+    })
+    .await
+    .map_err(|e| format!("音频分析任务异常: {e}"))?
 }

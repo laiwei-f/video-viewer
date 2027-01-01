@@ -210,17 +210,20 @@ export function useMediaEngine(
                   },
                   autoSwitchBitrate: {
                     video: true,
+                    audio: false,
                   },
                 },
                 buffer: {
                   fastSwitchEnabled: true,
-                  bufferTimeAtTopQuality: 20,
-                  bufferTimeDefault: 12,
-                  bufferToKeep: 20,
+                  bufferTimeAtTopQuality: 30,
+                  bufferTimeDefault: 20,
+                  bufferToKeep: 30,
                 },
               },
             });
             player.initialize(video, resolvedSrc, false);
+            video.addEventListener('loadedmetadata', applyResume);
+            video.addEventListener('canplay', applyResume);
             player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
               if (cancelled) return;
               applyResume();
@@ -254,6 +257,8 @@ export function useMediaEngine(
       return () => {
         cancelled = true;
         loadedSourceRef.current = null;
+        video.removeEventListener('loadedmetadata', applyResume);
+        video.removeEventListener('canplay', applyResume);
         cleanup();
       };
     }
@@ -268,13 +273,23 @@ export function useMediaEngine(
           }
           try {
             setEngineName('mpegts.js');
-            const player = mpegts.createPlayer({
-              type: itemFormat === 'FLV' ? 'flv' : 'mpegts',
-              url: resolvedSrc,
-              isLive: false,
-              hasAudio: true,
-              hasVideo: true,
-            });
+            const player = mpegts.createPlayer(
+              {
+                type: itemFormat === 'FLV' ? 'flv' : 'mpegts',
+                url: resolvedSrc,
+                isLive: false,
+                hasAudio: true,
+                hasVideo: true,
+              },
+              {
+                enableWorker: true,
+                enableStashBuffer: false,
+                lazyLoad: false,
+                autoCleanupSourceBuffer: true,
+                autoCleanupMaxBackwardDuration: 60,
+                autoCleanupMinBackwardDuration: 30,
+              }
+            );
             mpegtsRef.current = player;
             player.attachMediaElement(video);
             player.load();

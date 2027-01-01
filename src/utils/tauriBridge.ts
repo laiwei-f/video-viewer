@@ -13,6 +13,23 @@ export async function convertLocalPathToUrl(filePath: string): Promise<string> {
   return convertFileSrc(filePath);
 }
 
+/**
+ * Register a local file path on the in-process Tokio loopback HTTP Range server
+ * (127.0.0.1) so seeking large MP4 / MKV / TS files jumps directly via OS seek
+ * instead of routing Range requests through WebView2 asset:// IPC.
+ */
+export async function registerLocalStreamUrl(filePath: string): Promise<string> {
+  if (isTauriEnv()) {
+    try {
+      const {invoke} = await import('@tauri-apps/api/core');
+      return await invoke<string>('register_local_stream_url', {path: filePath});
+    } catch {
+      // Fallback cleanly to Tauri asset:// protocol
+    }
+  }
+  return convertLocalPathToUrl(filePath);
+}
+
 export interface ScannedFolderFile {
   path: string;
   fileName: string;
@@ -193,6 +210,7 @@ export interface BilibiliVideoInfo {
   uploader?: string;
   duration?: number;
   coverUrl?: string;
+  rawCoverUrl?: string;
   streamUrl?: string;
   streamLabel?: string;
   formats: BilibiliQualityOption[];
@@ -368,3 +386,173 @@ export async function listenAudioExtractProgress(
   );
   return unlisten;
 }
+
+/* ---------- Portable EXE-adjacent data/ folder storage ---------- */
+
+export interface DesktopAppData {
+  version: number;
+  updatedAt: number;
+  prefs?: unknown;
+  progressMap?: Record<string, unknown>;
+  libraryRefs?: unknown[];
+  folders?: unknown[];
+  deletedSampleIds?: string[];
+  markers?: unknown[];
+  biliTools?: Record<string, unknown>;
+}
+
+export async function getDesktopDataDir(): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    return await invoke<string>('get_data_dir');
+  } catch {
+    return null;
+  }
+}
+
+export async function loadDesktopAppData(): Promise<DesktopAppData | null> {
+  if (!isTauriEnv()) return null;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    const raw = await invoke<string | null>('load_app_data');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DesktopAppData;
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveDesktopAppData(data: DesktopAppData): Promise<void> {
+  if (!isTauriEnv()) return;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    await invoke('save_app_data', {content: JSON.stringify(data)});
+  } catch {
+    // ignore disk errors silently
+  }
+}
+
+/* ---------- Portable EXE-adjacent data/covers/ WebP cache ---------- */
+
+export async function fetchBilibiliCoverBytes(url: string): Promise<Uint8Array | null> {
+  if (!isTauriEnv() || !url) return null;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    const arr = await invoke<number[]>('fetch_cover_bytes', {url});
+    if (!Array.isArray(arr) || arr.length === 0) return null;
+    return new Uint8Array(arr);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCoverToDisk(
+  coverKey: string,
+  bytes: Uint8Array
+): Promise<string | null> {
+  if (!isTauriEnv() || bytes.length === 0) return null;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    return await invoke<string>('save_cover_file', {
+      coverKey,
+      bytes: Array.from(bytes),
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveCoverAssetUrl(fileName: string): Promise<string | null> {
+  if (!isTauriEnv() || !fileName) return null;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    const fullPath = await invoke<string | null>('resolve_cover_path', {fileName});
+    if (!fullPath) return null;
+    return await convertLocalPathToUrl(fullPath);
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteCoverFromDisk(fileName: string): Promise<void> {
+  if (!isTauriEnv() || !fileName) return;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    await invoke('delete_cover_file', {fileName});
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+/* ---------- Portable EXE-adjacent data/heatmaps/ audio energy cache ---------- */
+
+export async function loadAudioHeatmapFromDisk(cacheKey: string): Promise<number[] | null> {
+  if (!isTauriEnv() || !cacheKey) return null;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    const arr = await invoke<number[] | null>('load_audio_heatmap', {cacheKey});
+    if (!Array.isArray(arr) || arr.length < 8) return null;
+    return arr;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveAudioHeatmapToDisk(
+  cacheKey: string,
+  bins: number[]
+): Promise<void> {
+  if (!isTauriEnv() || !cacheKey || bins.length < 8) return;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    const payload = bins.map((v) => Math.max(0, Math.min(100, Math.round(v))));
+    await invoke('save_audio_heatmap', {cacheKey, bins: payload});
+  } catch {
+    // ignore disk errors silently
+  }
+}
+
+export async function analyzeAudioHeatmapDesktop(params: {
+  target: string;
+  bins?: number;
+  customFfmpeg?: string;
+}): Promise<number[] | null> {
+  if (!isTauriEnv() || !params.target) return null;
+  try {
+    const {invoke} = await import('@tauri-apps/api/core');
+    const arr = await invoke<number[]>('analyze_audio_heatmap', {
+      target: params.target,
+      bins: params.bins ?? 140,
+      customFfmpeg: params.customFfmpeg || null,
+    });
+    if (!Array.isArray(arr) || arr.length < 8) return null;
+    return arr;
+  } catch {
+    return null;
+  }
+}
+
+/* ---------- Tampermonkey / Browser Companion Bridge (127.0.0.1:47821) ---------- */
+
+export interface ExternalAddPayload {
+  url: string;
+  title?: string | null;
+  autoPlay?: boolean;
+}
+
+export async function listenExternalAdd(
+  handler: (payload: ExternalAddPayload) => void
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const {listen} = await import('@tauri-apps/api/event');
+  const unlisten = await listen<ExternalAddPayload>('purereel-external-add', (event) => {
+    if (event.payload && typeof event.payload.url === 'string') {
+      handler(event.payload);
+    }
+  });
+  return unlisten;
+}
+
+

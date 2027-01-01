@@ -3,7 +3,6 @@ import {
   AlertCircle,
   Cast,
   Check,
-  Download,
   FolderOpen,
   Headphones,
   Loader2,
@@ -24,7 +23,6 @@ import {
 } from 'lucide-react';
 import type {
   AspectRatioMode,
-  CacheProgress,
   QualityLevel,
   SubtitleStyle,
   SubtitleTrack,
@@ -32,7 +30,7 @@ import type {
   VideoMarker,
 } from '../types/media';
 import {hasDroppedDirectory} from '../utils/fileHandleStore';
-import {formatTime, isStreamOnlyFormat} from '../utils/format';
+import {formatTime} from '../utils/format';
 import {getMarkerColor, hasCustomMarkerNote} from '../utils/markerColors';
 import {findActiveCues} from '../utils/subtitleParser';
 
@@ -43,6 +41,106 @@ const ASPECT_OPTIONS: {value: AspectRatioMode; label: string}[] = [
   {value: '16:9', label: '16:9'},
   {value: '4:3', label: '4:3'},
 ];
+
+const HEAT_STOPS: [number, number, number, number, number][] = [
+  [0.0, 229, 169, 60, 22],   // quiet: soft muted amber
+  [0.28, 229, 169, 60, 74],  // low ambience / soft speech
+  [0.56, 240, 165, 48, 162], // active voice / rhythm
+  [0.80, 249, 121, 44, 228], // energetic peak
+  [1.0, 239, 76, 44, 255],   // climax / loud burst
+];
+
+function sampleHeatColor(norm: number): [number, number, number, number] {
+  const t = Math.max(0, Math.min(1, norm));
+  for (let i = 0; i < HEAT_STOPS.length - 1; i++) {
+    const a = HEAT_STOPS[i];
+    const b = HEAT_STOPS[i + 1];
+    if (t >= a[0] && t <= b[0]) {
+      const f = (t - a[0]) / (b[0] - a[0] || 1);
+      return [
+        Math.round(a[1] + (b[1] - a[1]) * f),
+        Math.round(a[2] + (b[2] - a[2]) * f),
+        Math.round(a[3] + (b[3] - a[3]) * f),
+        Math.round(a[4] + (b[4] - a[4]) * f),
+      ];
+    }
+  }
+  const last = HEAT_STOPS[HEAT_STOPS.length - 1];
+  return [last[1], last[2], last[3], last[4]];
+}
+
+const AudioHeatmapStrip: React.FC<{
+  bins: number[];
+  mode: 'heatmap' | 'waveform';
+  progressPct: number;
+}> = ({bins, mode, progressPct}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const waveProgressKey = mode === 'waveform' ? Math.round(progressPct * 2) : 0;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || bins.length < 2) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    if (mode === 'waveform') {
+      const width = Math.max(bins.length * 4, 420);
+      const height = 36;
+      canvas.width = width;
+      canvas.height = height;
+      ctx.clearRect(0, 0, width, height);
+
+      const barCount = bins.length;
+      const step = width / barCount;
+      const barW = Math.max(1.5, step * 0.66);
+      const offset = (step - barW) * 0.5;
+      const playedX = (Math.max(0, Math.min(100, waveProgressKey / 2)) / 100) * width;
+
+      for (let i = 0; i < barCount; i++) {
+        const v = Math.max(0, Math.min(1, (bins[i] ?? 0) / 100));
+        const barH = Math.max(3, Math.round((0.12 + v * 0.88) * height));
+        const x = i * step + offset;
+        const y = height - barH;
+        const [r, g, b] = sampleHeatColor(v);
+        const isPlayed = x + barW * 0.5 <= playedX;
+        const alpha = isPlayed ? 0.58 + v * 0.42 : 0.24 + v * 0.48;
+        ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+        ctx.fillRect(x, y, barW, barH);
+      }
+      return;
+    }
+
+    const width = Math.min(560, Math.max(bins.length * 2, 240));
+    canvas.width = width;
+    canvas.height = 1;
+    const img = ctx.createImageData(width, 1);
+    const data = img.data;
+    const maxIdx = bins.length - 1;
+    for (let x = 0; x < width; x++) {
+      const pos = (x / Math.max(1, width - 1)) * maxIdx;
+      const i0 = Math.floor(pos);
+      const i1 = Math.min(maxIdx, i0 + 1);
+      const frac = pos - i0;
+      const v = (bins[i0] * (1 - frac) + bins[i1] * frac) / 100;
+      const [r, g, b, a] = sampleHeatColor(v);
+      const off = x * 4;
+      data[off] = r;
+      data[off + 1] = g;
+      data[off + 2] = b;
+      data[off + 3] = a;
+    }
+    ctx.putImageData(img, 0, 0);
+  }, [bins, mode, waveProgressKey]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      aria-hidden="true"
+      className="block h-full w-full"
+    />
+  );
+};
 
 interface VideoPlayerProps {
   videoRef: React.RefObject<HTMLVideoElement | null>;
@@ -66,8 +164,6 @@ interface VideoPlayerProps {
   qualities: QualityLevel[];
   activeQuality: number;
   castState: 'connecting' | 'connected' | 'disconnected';
-  cacheProgress?: CacheProgress;
-  isCached: boolean;
   onTogglePlay: () => void;
   onSeek: (time: number) => void;
   onSkip: (delta: number) => void;
@@ -82,7 +178,6 @@ interface VideoPlayerProps {
   onToggleSubtitlesQuick: () => void;
   onOpenCast: () => void;
   onSelectQuality: (index: number) => void;
-  onCacheToggle: () => void;
   onDropFiles: (files: File[]) => void;
   onRetry: () => void;
   onOpenAddModal: () => void;
@@ -96,6 +191,9 @@ interface VideoPlayerProps {
   onAddPointMarker?: () => void;
   onClearLoopRange?: () => void;
   shortcutsEnabled?: boolean;
+  audioHeatmap?: number[] | null;
+  heatmapMode?: 'heatmap' | 'waveform';
+  onChangeHeatmapMode?: (mode: 'heatmap' | 'waveform') => void;
 }
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
@@ -120,8 +218,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   qualities,
   activeQuality,
   castState,
-  cacheProgress,
-  isCached,
   onTogglePlay,
   onSeek,
   onSkip,
@@ -136,7 +232,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onToggleSubtitlesQuick,
   onOpenCast,
   onSelectQuality,
-  onCacheToggle,
   onDropFiles,
   onRetry,
   onOpenAddModal,
@@ -150,13 +245,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onAddPointMarker,
   onClearLoopRange,
   shortcutsEnabled = true,
+  audioHeatmap = null,
+  heatmapMode = 'heatmap',
+  onChangeHeatmapMode,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const progressRef = useRef<HTMLDivElement>(null);
   const isHoveringControlsRef = useRef(false);
+  const isPointerInsideRef = useRef(false);
   const hideTimerRef = useRef<number | null>(null);
 
-  const [controlsVisible, setControlsVisible] = useState(true);
+  const [controlsVisible, setControlsVisible] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isDraggingStage, setIsDraggingStage] = useState(false);
   const [hoverTime, setHoverTime] = useState<number | null>(null);
@@ -165,10 +264,42 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [seekFeedback, setSeekFeedback] = useState<{side: 'left' | 'right'; text: string} | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const [posterFailed, setPosterFailed] = useState(false);
+  const [videoAspect, setVideoAspect] = useState<number | null>(null);
 
   useEffect(() => {
     setPosterFailed(false);
   }, [item?.id, item?.poster]);
+
+  // Reset and track actual video intrinsic aspect ratio so the stage hugs the video cleanly without black bars
+  useEffect(() => {
+    const resMatch = item?.resolution?.match(/^(\d+)\s*[×x]\s*(\d+)$/i);
+    if (resMatch) {
+      const rw = Number(resMatch[1]);
+      const rh = Number(resMatch[2]);
+      if (rw > 0 && rh > 0) {
+        setVideoAspect(rw / rh);
+      } else {
+        setVideoAspect(null);
+      }
+    } else {
+      setVideoAspect(null);
+    }
+
+    const v = videoRef.current;
+    if (!v) return;
+    const syncAspect = () => {
+      if (v.videoWidth > 0 && v.videoHeight > 0) {
+        setVideoAspect(v.videoWidth / v.videoHeight);
+      }
+    };
+    syncAspect();
+    v.addEventListener('loadedmetadata', syncAspect);
+    v.addEventListener('resize', syncAspect);
+    return () => {
+      v.removeEventListener('loadedmetadata', syncAspect);
+      v.removeEventListener('resize', syncAspect);
+    };
+  }, [item?.id, item?.resolution, videoRef]);
 
   const showSeekFeedback = useCallback((side: 'left' | 'right', text: string) => {
     setSeekFeedback({side, text});
@@ -195,11 +326,29 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [openMenu, audioOnlyMode]);
 
   useEffect(() => {
-    revealControls();
+    if (isPointerInsideRef.current) {
+      revealControls();
+    } else if (openMenu === 'none' && !audioOnlyMode) {
+      setControlsVisible(false);
+    }
     return () => {
       if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
     };
   }, [openMenu, audioOnlyMode, isPlaying, revealControls]);
+
+  useEffect(() => {
+    const handleDocLeave = () => {
+      isPointerInsideRef.current = false;
+      isHoveringControlsRef.current = false;
+      setHoverTime(null);
+      if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+      if (openMenu === 'none' && !audioOnlyMode) {
+        setControlsVisible(false);
+      }
+    };
+    document.addEventListener('mouseleave', handleDocLeave);
+    return () => document.removeEventListener('mouseleave', handleDocLeave);
+  }, [openMenu, audioOnlyMode]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -345,6 +494,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
   const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0;
+  const hasHeatmap = Boolean(audioHeatmap && audioHeatmap.length >= 8 && duration > 0);
+  const hoveredHeat = useMemo(() => {
+    if (!hasHeatmap || !audioHeatmap || hoverTime === null || duration <= 0) return null;
+    const ratio = Math.max(0, Math.min(1, hoverTime / duration));
+    const idx = Math.min(audioHeatmap.length - 1, Math.round(ratio * (audioHeatmap.length - 1)));
+    return audioHeatmap[idx] ?? null;
+  }, [hasHeatmap, audioHeatmap, hoverTime, duration]);
 
   const seekFromClientX = (clientX: number) => {
     const bar = progressRef.current;
@@ -420,19 +576,48 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           ? 'object-fill aspect-[4/3] max-h-full max-w-full'
           : 'object-contain w-full h-full';
 
-  const canCacheCurrent = item && !isStreamOnlyFormat(item.format) && !item.localPath && !item.needsRebind;
   const showControls = controlsVisible || openMenu !== 'none' || audioOnlyMode || Boolean(item?.needsRebind);
 
+  const rawRatio =
+    aspectRatio === '4:3'
+      ? 4 / 3
+      : aspectRatio === '16:9'
+        ? 16 / 9
+        : videoAspect || 16 / 9;
+  // Clamp extreme ratios so vertical videos keep a usable control bar and ultrawides fit gracefully
+  const effectiveRatio = Math.max(1.0, Math.min(2.4, rawRatio));
+  const stageStyle: React.CSSProperties | undefined = isFullscreen
+    ? undefined
+    : {
+        aspectRatio: `${effectiveRatio}`,
+        width: `min(100%, calc((100vh - 192px) * ${effectiveRatio}))`,
+      };
+  const ambientPoster = !posterFailed ? item?.poster || item?.remoteCoverUrl : undefined;
+
   return (
+    <div className={isFullscreen ? '' : 'w-full flex justify-center'}>
     <div
       ref={containerRef}
-      className={`cinema-stage relative w-full select-none overflow-hidden bg-black ${
-        isFullscreen ? 'h-screen w-screen rounded-none' : 'aspect-video rounded-2xl border border-white/8'
+      style={stageStyle}
+      className={`cinema-stage relative select-none overflow-hidden bg-[#121418] ${
+        isFullscreen
+          ? 'h-screen w-screen rounded-none'
+          : 'min-h-[260px] rounded-2xl border border-white/8'
       } ${!showControls ? 'cursor-none' : ''}`}
-      onMouseMove={revealControls}
+      onMouseEnter={() => {
+        isPointerInsideRef.current = true;
+        revealControls();
+      }}
+      onMouseMove={() => {
+        isPointerInsideRef.current = true;
+        revealControls();
+      }}
       onMouseLeave={() => {
+        isPointerInsideRef.current = false;
         isHoveringControlsRef.current = false;
-        if (isPlaying && openMenu === 'none' && !audioOnlyMode) {
+        setHoverTime(null);
+        if (hideTimerRef.current) window.clearTimeout(hideTimerRef.current);
+        if (openMenu === 'none' && !audioOnlyMode) {
           setControlsVisible(false);
         }
       }}
@@ -445,13 +630,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }}
       onDrop={handleDrop}
     >
+      {/* Subtle ambient backdrop behind <video> (for vertical/loading states, never harsh black bars) */}
+      {ambientPoster && !isFullscreen && (
+        <img
+          src={ambientPoster}
+          alt=""
+          aria-hidden="true"
+          referrerPolicy="no-referrer"
+          className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover blur-2xl opacity-45"
+        />
+      )}
+
       {/* Underlying video element always mounted so audio keeps playing in background mode */}
       <video
         ref={videoRef}
         playsInline
         preload="auto"
-        poster={item?.poster}
-        className={`block bg-black transition-opacity duration-200 ${videoFitClass} ${
+        poster={item?.poster || item?.remoteCoverUrl}
+        className={`relative z-[1] block bg-transparent transition-opacity duration-200 ${videoFitClass} ${
           audioOnlyMode ? 'opacity-0 pointer-events-none' : 'opacity-100'
         }`}
         onClick={() => {
@@ -652,12 +848,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   <span className="text-[#E5A93C]">已投屏到电视</span>
                 </>
               )}
-              {isCached && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="text-[#E5A93C]">已离线缓存</span>
-                </>
-              )}
               {activeLoopRange && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -674,37 +864,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </div>
 
           <div className="pointer-events-auto flex items-center gap-1 shrink-0">
-            {canCacheCurrent && (
-              <button
-                type="button"
-                onClick={onCacheToggle}
-                aria-label={isCached ? '已离线缓存' : '离线缓存此视频'}
-                title={isCached ? '已离线缓存（点击移除）' : '离线缓存至本机'}
-                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  isCached
-                    ? 'text-[#E5A93C] bg-black/45 hover:bg-black/65'
-                    : 'text-[#F1F2F4] bg-black/35 hover:bg-black/60'
-                }`}
-              >
-                {cacheProgress && cacheProgress.status === 'downloading' ? (
-                  <>
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span className="font-mono-num">{cacheProgress.percent}%</span>
-                  </>
-                ) : isCached ? (
-                  <>
-                    <Check className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">已缓存</span>
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">缓存</span>
-                  </>
-                )}
-              </button>
-            )}
-
             <button
               type="button"
               onClick={onToggleAudioOnly}
@@ -764,7 +923,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           showControls ? 'opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
-        {/* Scrubber Track */}
+        {/* Scrubber Track + Audio Energy Heatmap */}
         <div
           ref={progressRef}
           role="slider"
@@ -773,14 +932,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           aria-valuemax={Math.round(duration || 0)}
           aria-valuenow={Math.round(currentTime)}
           tabIndex={0}
-          className="group relative flex h-5 w-full cursor-pointer items-center"
+          className={`group relative flex w-full cursor-pointer flex-col justify-center ${
+            hasHeatmap ? 'py-1' : 'h-5'
+          }`}
           onClick={(e) => seekFromClientX(e.clientX)}
           onMouseMove={handleProgressHover}
           onMouseLeave={() => setHoverTime(null)}
         >
           {hoverTime !== null && (
             <div
-              className="pointer-events-none absolute bottom-7 -translate-x-1/2 rounded-lg bg-[#121418] border border-white/15 px-2.5 py-1.5 text-[11px] text-[#F1F2F4] shadow-xl max-w-[260px]"
+              className={`pointer-events-none absolute -translate-x-1/2 rounded-lg bg-[#121418] border border-white/15 px-2.5 py-1.5 text-[11px] text-[#F1F2F4] shadow-xl max-w-[260px] ${
+                hasHeatmap
+                  ? heatmapMode === 'waveform'
+                    ? 'bottom-10'
+                    : 'bottom-8'
+                  : 'bottom-7'
+              }`}
               style={{left: `${Math.max(12, Math.min(88, hoverPct))}%`}}
             >
               <div className="flex items-center gap-1.5 whitespace-nowrap">
@@ -800,6 +967,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     {hoveredMarker.type === 'range' ? '时间段' : '时间点'}
                   </span>
                 )}
+                {hoveredHeat !== null && hoveredHeat >= 65 && (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[#F9792C]">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#F9792C]" />
+                    高能
+                  </span>
+                )}
               </div>
               {hoveredMarker && hasCustomMarkerNote(hoveredMarker) && (
                 <div className="mt-1 border-t border-white/10 pt-1 text-[11px] leading-snug text-[#D1D5DB] break-words">
@@ -811,7 +984,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
           {/* Range marker track sitting distinctly above the playback bar */}
           {duration > 0 && rangeMarkers.length > 0 && (
-              <div className="pointer-events-none absolute inset-x-0 top-[2px] h-[5px]">
+              <div className="pointer-events-none absolute inset-x-0 top-[0px] h-[4px]">
                 {rangeMarkers.map((m) => {
                     const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
                     const right = Math.max(left, Math.min(100, ((m.endTime as number) / duration) * 100));
@@ -834,61 +1007,96 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </div>
             )}
 
-          <div className="relative h-1 w-full rounded-full bg-white/22 transition-transform duration-150 group-hover:scale-y-150">
-            <div
-              className="absolute inset-y-0 left-0 rounded-full bg-white/32"
-              style={{width: `${bufferedPct}%`}}
-            />
-            {/* Range marker translucent fill + crisp start/end boundary ticks on track */}
-            {duration > 0 &&
-              rangeMarkers.map((m) => {
-                  const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
-                  const right = Math.max(left, Math.min(100, ((m.endTime as number) / duration) * 100));
-                  const color = getMarkerColor(m);
-                  return (
-                    <div
-                      key={m.id}
-                      className="absolute inset-y-0 border-x-[2px]"
-                      style={{
-                        left: `${left}%`,
-                        width: `${Math.max(0.8, right - left)}%`,
-                        backgroundColor: `${color}55`,
-                        borderColor: color,
-                      }}
-                    />
-                  );
-                })}
-            <div
-              className="absolute inset-y-0 left-0 rounded-full bg-[#E5A93C]"
-              style={{width: `${progressPct}%`}}
-            />
-            {/* Point marker pins */}
-            {duration > 0 &&
-              pointMarkers.map((m) => {
-                  const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
-                  return (
-                    <div
-                      key={m.id}
-                      className="absolute -top-[5px] flex flex-col items-center -translate-x-1/2"
-                      style={{left: `${left}%`}}
-                    >
-                      <span className="h-[5px] w-[5px] rounded-full bg-[#FDE68A] shadow-sm" />
-                      <span className="h-[8px] w-[1.5px] bg-[#FDE68A]/90" />
-                    </div>
-                  );
-                })}
-            {/* Pending range start indicator */}
-            {duration > 0 && pendingRangeStart !== null && (
+          <div className="relative flex h-3 w-full items-center">
+            <div className="relative h-1 w-full rounded-full bg-white/22 transition-transform duration-150 group-hover:scale-y-150">
               <div
-                className="absolute top-1/2 h-3.5 w-[2px] -translate-x-1/2 -translate-y-1/2 bg-[#38BDF8]"
-                style={{left: `${Math.max(0, Math.min(100, (pendingRangeStart / duration) * 100))}%`}}
+                className="absolute inset-y-0 left-0 rounded-full bg-white/32"
+                style={{width: `${bufferedPct}%`}}
               />
-            )}
+              {/* Range marker translucent fill + crisp start/end boundary ticks on track */}
+              {duration > 0 &&
+                rangeMarkers.map((m) => {
+                    const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
+                    const right = Math.max(left, Math.min(100, ((m.endTime as number) / duration) * 100));
+                    const color = getMarkerColor(m);
+                    return (
+                      <div
+                        key={m.id}
+                        className="absolute inset-y-0 border-x-[2px]"
+                        style={{
+                          left: `${left}%`,
+                          width: `${Math.max(0.8, right - left)}%`,
+                          backgroundColor: `${color}55`,
+                          borderColor: color,
+                        }}
+                      />
+                    );
+                  })}
+              <div
+                className="absolute inset-y-0 left-0 rounded-full bg-[#E5A93C]"
+                style={{width: `${progressPct}%`}}
+              />
+              {/* Point marker pins */}
+              {duration > 0 &&
+                pointMarkers.map((m) => {
+                    const left = Math.max(0, Math.min(100, (m.startTime / duration) * 100));
+                    return (
+                      <div
+                        key={m.id}
+                        className="absolute -top-[5px] flex flex-col items-center -translate-x-1/2"
+                        style={{left: `${left}%`}}
+                      >
+                        <span className="h-[5px] w-[5px] rounded-full bg-[#FDE68A] shadow-sm" />
+                        <span className="h-[8px] w-[1.5px] bg-[#FDE68A]/90" />
+                      </div>
+                    );
+                  })}
+              {/* Pending range start indicator */}
+              {duration > 0 && pendingRangeStart !== null && (
+                <div
+                  className="absolute top-1/2 h-3.5 w-[2px] -translate-x-1/2 -translate-y-1/2 bg-[#38BDF8]"
+                  style={{left: `${Math.max(0, Math.min(100, (pendingRangeStart / duration) * 100))}%`}}
+                />
+              )}
+            </div>
+            <div
+              className="pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#F1F2F4] border-2 border-[#E5A93C] shadow-md transition-transform duration-150 scale-0 group-hover:scale-100"
+              style={{left: `${progressPct}%`}}
+            />
           </div>
-          <div
-            className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-[#F1F2F4] border-2 border-[#E5A93C] shadow-md transition-transform duration-150 scale-0 group-hover:scale-100"
-            style={{left: `${progressPct}%`}}
-          />
+
+          {hasHeatmap && audioHeatmap && (
+            <div
+              className={`relative mt-[3px] w-full overflow-hidden transition-all duration-150 ${
+                heatmapMode === 'waveform'
+                  ? 'h-[14px] rounded-sm bg-transparent group-hover:h-[18px]'
+                  : 'h-[5px] rounded-full bg-white/10 group-hover:h-[7px]'
+              }`}
+              title={
+                heatmapMode === 'waveform'
+                  ? '声音波形图（点击可直接跳播，可在右下角设置切换热力图）'
+                  : '声音高能热力条（颜色越深声音越强，点击可直接跳播，可在右下角设置切换波形图）'
+              }
+            >
+              <AudioHeatmapStrip
+                bins={audioHeatmap}
+                mode={heatmapMode}
+                progressPct={progressPct}
+              />
+              {heatmapMode === 'heatmap' && (
+                <div
+                  className="pointer-events-none absolute inset-y-0 left-0 bg-white/[0.06]"
+                  style={{width: `${progressPct}%`}}
+                />
+              )}
+              {hoverTime !== null && (
+                <div
+                  className="pointer-events-none absolute inset-y-0 w-[1.5px] -translate-x-1/2 bg-white/85"
+                  style={{left: `${hoverPct}%`}}
+                />
+              )}
+            </div>
+          )}
         </div>
 
         {/* Control Buttons Row */}
@@ -1097,13 +1305,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <Subtitles className="w-4 h-4" />
             </button>
 
-            {/* Aspect Ratio / More Settings */}
-            <div className="relative hidden sm:block">
+            {/* Aspect Ratio / Energy Bar Settings */}
+            <div className="relative">
               <button
                 type="button"
                 onClick={() => setOpenMenu(openMenu === 'settings' ? 'none' : 'settings')}
-                aria-label="画幅比例"
-                title="画幅比例"
+                aria-label="画幅与高能条设置"
+                title="画幅与高能条设置"
                 className="flex h-10 w-9 items-center justify-center rounded-lg text-[#E5E7EB] hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
               >
                 <SlidersHorizontal className="w-4 h-4" />
@@ -1129,6 +1337,35 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       {aspectRatio === opt.value && <Check className="w-3.5 h-3.5" />}
                     </button>
                   ))}
+                  {onChangeHeatmapMode && (
+                    <>
+                      <div className="my-1 border-t border-white/8" />
+                      <div className="px-2.5 py-1.5 text-[11px] text-[#6B7280]">高能条样式</div>
+                      {(
+                        [
+                          {value: 'heatmap', label: '热力图'},
+                          {value: 'waveform', label: '波形图'},
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            onChangeHeatmapMode(opt.value);
+                            setOpenMenu('none');
+                          }}
+                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-xs transition-colors cursor-pointer ${
+                            heatmapMode === opt.value
+                              ? 'bg-[#E5A93C]/18 text-[#E5A93C]'
+                              : 'text-[#E5E7EB] hover:bg-white/8'
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {heatmapMode === opt.value && <Check className="w-3.5 h-3.5" />}
+                        </button>
+                      ))}
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -1172,6 +1409,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </div>
         </div>
       </div>
+    </div>
     </div>
   );
 };

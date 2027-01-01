@@ -45,6 +45,7 @@ function loadToolPrefs(): SharedToolPrefs {
 function saveToolPrefs(prefs: SharedToolPrefs) {
   try {
     localStorage.setItem(BILI_TOOLS_KEY, JSON.stringify(prefs));
+    window.dispatchEvent(new CustomEvent('purereel:bili-prefs-changed', {detail: prefs}));
   } catch {
     // ignore
   }

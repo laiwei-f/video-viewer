@@ -7,7 +7,6 @@ import {
   Download,
   Film,
   Flag,
-  HardDrive,
   Headphones,
   Info,
   Loader2,
@@ -21,6 +20,7 @@ import {
   Repeat1,
   Subtitles,
   Sun,
+  Tag,
   Upload,
   WifiOff,
   X,
@@ -32,10 +32,10 @@ import {ExtractAudioModal, type ExtractAudioRange} from './components/ExtractAud
 import {FormatSupportView} from './components/FormatSupportView';
 import {MarkersView} from './components/MarkersView';
 import {MediaLibrary} from './components/MediaLibrary';
-import {OfflineCacheView} from './components/OfflineCacheView';
 import {PlaylistSidebar} from './components/PlaylistSidebar';
 import {PWAInstallButton} from './components/PWAInstallButton';
 import {SubtitlePanel} from './components/SubtitlePanel';
+import {VideoMetaModal} from './components/VideoMetaModal';
 import {VideoPlayer} from './components/VideoPlayer';
 import {useCastController} from './hooks/useCastController';
 import {useMediaEngine} from './hooks/useMediaEngine';
@@ -46,6 +46,7 @@ import type {
   AspectRatioMode,
   CacheProgress,
   DownloadTask,
+  LibrarySortMode,
   MediaFolder,
   PlaybackPreferences,
   SavedProgressEntry,
@@ -54,6 +55,7 @@ import type {
   VideoItem,
   VideoMarker,
 } from './types/media';
+import {resolveVideoAudioHeatmap} from './utils/audioHeatmap';
 import {
   deleteFileHandle,
   getFileHandle,
@@ -82,21 +84,29 @@ import {
   getStorageUsage,
   listCachedRecords,
 } from './utils/offlineCache';
+import {cacheBilibiliCoverToDisk} from './utils/coverCache';
 import {SAMPLE_VIDEOS} from './utils/sampleLibrary';
 import {fetchSubtitleTrack, readSubtitleFile} from './utils/subtitleParser';
 import {
   convertLocalPathToUrl,
+  deleteCoverFromDisk,
   getBaseNameFromPath,
   getFileSignatureKey,
   getLocalFileSize,
   isLocalDirectory,
   isTauriEnv,
   listenBilibiliDownloadProgress,
+  listenExternalAdd,
   listenTauriDragDrop,
+  loadDesktopAppData,
   normalizePathKey,
   openLocalFolder,
+  parseBilibiliVideo,
   pickDirectoryDialog,
   readLocalSubtitleFromPath,
+  registerLocalStreamUrl,
+  resolveCoverAssetUrl,
+  saveDesktopAppData,
   scanLocalFolder,
   startBilibiliDownload,
 } from './utils/tauriBridge';
@@ -108,6 +118,7 @@ const LIBRARY_REFS_KEY = 'purereel_library_refs_v2';
 const FOLDERS_KEY = 'purereel_folders_v1';
 const DELETED_SAMPLES_KEY = 'purereel_deleted_samples_v1';
 const MARKERS_KEY = 'purereel_markers_v1';
+const BILI_TOOLS_KEY = 'purereel_bili_tools_v1';
 const LEGACY_POSITIONS_KEY = 'purereel_positions_v1';
 const LEGACY_STREAMS_KEY = 'purereel_streams_v1';
 
@@ -120,6 +131,7 @@ const DEFAULT_PREFS: PlaybackPreferences = {
   loopMode: 'none',
   playlistOpen: true,
   libraryCardWidth: 280,
+  librarySort: 'addedDesc',
   theme: 'dark',
   subtitleStyle: {
     fontSize: 20,
@@ -128,6 +140,130 @@ const DEFAULT_PREFS: PlaybackPreferences = {
     bottomOffset: 34,
   },
 };
+
+function isEphemeralBiliProxyUrl(url: string): boolean {
+  return (
+    url.includes('://127.0.0.1:') &&
+    (url.includes('/stream/') || url.includes('/mpd/'))
+  );
+}
+
+function isLocalhostProxyUrl(url?: string): boolean {
+  return Boolean(url && url.includes('://127.0.0.1:'));
+}
+
+function isEphemeralAssetUrl(url?: string): boolean {
+  if (!url) return false;
+  return (
+    url.includes('://127.0.0.1:') ||
+    url.startsWith('asset:') ||
+    url.includes('asset.localhost')
+  );
+}
+
+function buildSerializableRefs(list: VideoItem[], stripDataPosters = false): VideoItem[] {
+  return list
+    .filter((i) => {
+      if (i.sourceKind === 'sample') return false;
+      // Keep Bilibili entries that carry a permanent sourceUrl; drop only orphaned ephemeral proxy URLs
+      if (i.sourceKind === 'stream' && isEphemeralBiliProxyUrl(i.src) && !(i.isBilibili && i.sourceUrl)) {
+        return false;
+      }
+      return true;
+    })
+    .map((i) => {
+      const isBili = Boolean(i.isBilibili && i.sourceUrl);
+      const hasDiskCover = Boolean(i.localCoverPath);
+      const rawPoster = hasDiskCover
+        ? undefined
+        : isBili
+          ? i.remoteCoverUrl || (!isEphemeralAssetUrl(i.poster) ? i.poster : undefined)
+          : !isEphemeralAssetUrl(i.poster)
+            ? i.poster
+            : undefined;
+      const safePoster =
+        stripDataPosters && rawPoster?.startsWith('data:') ? undefined : rawPoster;
+      return {
+        id: i.id,
+        title: i.title,
+        subtitle: i.subtitle,
+        src: i.sourceKind === 'stream' && !isBili && !isEphemeralBiliProxyUrl(i.src) ? i.src : '',
+        sourceUrl: isBili ? i.sourceUrl : i.sourceUrl,
+        isBilibili: isBili || undefined,
+        remoteCoverUrl: isBili ? i.remoteCoverUrl : undefined,
+        localCoverPath: i.localCoverPath,
+        localPath: i.localPath,
+        progressKey: i.progressKey || i.id,
+        hasFileHandle: i.hasFileHandle,
+        fileName: i.fileName,
+        poster: safePoster,
+        format: i.format,
+        sourceKind: i.sourceKind,
+        duration: i.duration,
+        sizeBytes: i.sizeBytes,
+        resolution: i.resolution,
+        codecHint: i.codecHint,
+        addedAt: i.addedAt,
+        cached: i.cached,
+        folderId: i.folderId,
+        tags: i.tags && i.tags.length > 0 ? i.tags : undefined,
+        note: i.note && i.note.trim() ? i.note : undefined,
+        subtitles: (i.subtitles || [])
+          .filter((s) => s.localPath || s.url)
+          .map((s) => ({
+            id: s.id,
+            label: s.label,
+            lang: s.lang,
+            format: s.format,
+            url: s.url,
+            localPath: s.localPath,
+            cues: [],
+          })),
+      };
+    });
+}
+
+function restoreLibraryRefs(savedRefs: VideoItem[], deletedSampleIds: string[]): VideoItem[] {
+  const tauri = isTauriEnv();
+  const deletedSet = new Set(deletedSampleIds);
+
+  const restoredRefs: VideoItem[] = savedRefs
+    .filter((item) => {
+      if (item.sourceKind === 'stream' && isEphemeralBiliProxyUrl(item.src || '') && !(item.isBilibili && item.sourceUrl)) {
+        return false;
+      }
+      return true;
+    })
+    .map((item) => {
+      if (item.sourceKind === 'local') {
+        if (item.localPath && tauri) {
+          return {...item, needsRebind: false, src: ''};
+        }
+        return {...item, src: '', needsRebind: !item.cached};
+      }
+      if (item.isBilibili || (item.sourceKind === 'stream' && item.sourceUrl)) {
+        const stableCover =
+          item.remoteCoverUrl || (!isEphemeralAssetUrl(item.poster) ? item.poster : undefined);
+        return {
+          ...item,
+          src: '',
+          isBilibili: true,
+          poster: stableCover,
+          remoteCoverUrl: item.remoteCoverUrl || stableCover,
+          localCoverPath: item.localCoverPath,
+          needsRebind: false,
+        };
+      }
+      return item;
+    });
+
+  const seenIds = new Set(restoredRefs.map((i) => i.id));
+  const samples = SAMPLE_VIDEOS.filter((s) => !seenIds.has(s.id) && !deletedSet.has(s.id)).map((s) => ({
+    ...s,
+    progressKey: s.id,
+  }));
+  return [...restoredRefs, ...samples];
+}
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -155,26 +291,7 @@ function loadInitialProgress(): Record<string, SavedProgressEntry> {
 function loadInitialLibrary(deletedSampleIds: string[]): VideoItem[] {
   const savedRefs = loadJson<VideoItem[]>(LIBRARY_REFS_KEY, []);
   const legacyStreams = savedRefs.length === 0 ? loadJson<VideoItem[]>(LEGACY_STREAMS_KEY, []) : [];
-  const tauri = isTauriEnv();
-  const deletedSet = new Set(deletedSampleIds);
-
-  const restoredRefs: VideoItem[] = [...savedRefs, ...legacyStreams].map((item) => {
-    if (item.sourceKind === 'local') {
-      if (item.localPath && tauri) {
-        return {...item, needsRebind: false, src: ''};
-      }
-      // Browser-only reference from previous session: keep progress & require permission/re-drop
-      return {...item, src: '', needsRebind: !item.cached};
-    }
-    return item;
-  });
-
-  const seenIds = new Set(restoredRefs.map((i) => i.id));
-  const samples = SAMPLE_VIDEOS.filter((s) => !seenIds.has(s.id) && !deletedSet.has(s.id)).map((s) => ({
-    ...s,
-    progressKey: s.id,
-  }));
-  return [...restoredRefs, ...samples];
+  return restoreLibraryRefs([...savedRefs, ...legacyStreams], deletedSampleIds);
 }
 
 export default function App() {
@@ -234,6 +351,7 @@ export default function App() {
   const [activeId, setActiveId] = useState<string>(() => initialLibraryRef.current?.[0]?.id || '');
   const [resolvedSrc, setResolvedSrc] = useState<string | null>(null);
   const [reloadSeed, setReloadSeed] = useState(0);
+  const [activeHeatmap, setActiveHeatmap] = useState<number[] | null>(null);
 
   // Offline cache state
   const [cachedIds, setCachedIds] = useState<Set<string>>(new Set());
@@ -263,6 +381,15 @@ export default function App() {
   const [extractModalOpen, setExtractModalOpen] = useState(false);
   const [extractTargetItem, setExtractTargetItem] = useState<VideoItem | null>(null);
   const [extractInitialRange, setExtractInitialRange] = useState<ExtractAudioRange | null>(null);
+  const [metaModalItem, setMetaModalItem] = useState<VideoItem | null>(null);
+  const [biliToolsState, setBiliToolsState] = useState<Record<string, unknown>>(() =>
+    loadJson<Record<string, unknown>>(BILI_TOOLS_KEY, {})
+  );
+  const desktopDataHydratedRef = useRef(false);
+  const desktopSaveTimerRef = useRef<number | null>(null);
+  const progressDesktopTimerRef = useRef<number | null>(null);
+  const resolvedSrcItemIdRef = useRef<string | null>(null);
+  const biliRefreshingRef = useRef<Set<string>>(new Set());
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -294,17 +421,80 @@ export default function App() {
     ? progressMap[activeItem.progressKey || activeItem.id]
     : undefined;
 
-  const flushProgressToStorage = useCallback(() => {
-    if (progressPersistTimerRef.current) {
-      window.clearTimeout(progressPersistTimerRef.current);
-      progressPersistTimerRef.current = null;
+  const allLibraryTags = useMemo(() => {
+    const tagSet = new Set<string>();
+    for (const item of library) {
+      if (item.tags) {
+        for (const t of item.tags) {
+          if (t.trim()) tagSet.add(t.trim());
+        }
+      }
     }
-    try {
-      localStorage.setItem(PROGRESS_KEY, JSON.stringify(progressMapRef.current));
-    } catch {
-      // ignore quota errors
+    return Array.from(tagSet).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  }, [library]);
+
+  const progressUpdatedMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const [k, entry] of Object.entries(progressMap)) {
+      if (entry?.updatedAt) map[k] = entry.updatedAt;
     }
+    return map;
+  }, [progressMap]);
+
+  const latestDesktopStateRef = useRef({
+    prefs,
+    library,
+    folders,
+    deletedSampleIds,
+    markers,
+    biliToolsState,
+  });
+  latestDesktopStateRef.current = {
+    prefs,
+    library,
+    folders,
+    deletedSampleIds,
+    markers,
+    biliToolsState,
+  };
+
+  const flushDesktopDataToDisk = useCallback(() => {
+    if (!isTauriEnv() || !desktopDataHydratedRef.current) return;
+    if (desktopSaveTimerRef.current) {
+      window.clearTimeout(desktopSaveTimerRef.current);
+      desktopSaveTimerRef.current = null;
+    }
+    const snap = latestDesktopStateRef.current;
+    saveDesktopAppData({
+      version: 1,
+      updatedAt: Date.now(),
+      prefs: snap.prefs,
+      progressMap: progressMapRef.current,
+      libraryRefs: buildSerializableRefs(snap.library, true),
+      folders: snap.folders,
+      deletedSampleIds: snap.deletedSampleIds,
+      markers: snap.markers,
+      biliTools: snap.biliToolsState,
+    });
   }, []);
+
+  const flushProgressToStorage = useCallback(
+    (persistDesktop = true) => {
+      if (progressPersistTimerRef.current) {
+        window.clearTimeout(progressPersistTimerRef.current);
+        progressPersistTimerRef.current = null;
+      }
+      try {
+        localStorage.setItem(PROGRESS_KEY, JSON.stringify(progressMapRef.current));
+      } catch {
+        // ignore quota errors
+      }
+      if (persistDesktop) {
+        flushDesktopDataToDisk();
+      }
+    },
+    [flushDesktopDataToDisk]
+  );
 
   const saveProgress = useCallback(
     (item: VideoItem | null | undefined, pos: number, dur?: number, syncImmediate = false) => {
@@ -321,15 +511,15 @@ export default function App() {
       };
 
       const now = Date.now();
-      if (syncImmediate || now - lastUiSyncRef.current > 3000) {
+      if (syncImmediate || now - lastUiSyncRef.current > 5000) {
         lastUiSyncRef.current = now;
         setProgressMap(progressMapRef.current);
       }
 
       if (syncImmediate) {
-        flushProgressToStorage();
+        flushProgressToStorage(true);
       } else if (!progressPersistTimerRef.current) {
-        progressPersistTimerRef.current = window.setTimeout(flushProgressToStorage, 4000);
+        progressPersistTimerRef.current = window.setTimeout(() => flushProgressToStorage(false), 8000);
       }
     },
     [flushProgressToStorage]
@@ -381,87 +571,131 @@ export default function App() {
     };
   }, [flushProgressToStorage]);
 
-  // Persist ONLY lightweight references (real local paths, file signatures, stream URLs) — ZERO video bytes!
+  // Listen for Bilibili external tool preference updates from modals
+  useEffect(() => {
+    const onBiliPrefsChanged = (evt: Event) => {
+      const detail = (evt as CustomEvent<Record<string, unknown>>).detail;
+      if (detail && typeof detail === 'object') {
+        setBiliToolsState(detail);
+      } else {
+        setBiliToolsState(loadJson<Record<string, unknown>>(BILI_TOOLS_KEY, {}));
+      }
+    };
+    window.addEventListener('purereel:bili-prefs-changed', onBiliPrefsChanged);
+    return () => window.removeEventListener('purereel:bili-prefs-changed', onBiliPrefsChanged);
+  }, []);
+
+  // Hydrate portable <exe_dir>/data/purereel_data.json on desktop startup (or migrate existing localStorage once)
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    let cancelled = false;
+    (async () => {
+      const data = await loadDesktopAppData();
+      if (cancelled) return;
+      if (data) {
+        if (data.prefs && typeof data.prefs === 'object') {
+          const savedPrefs = data.prefs as Partial<PlaybackPreferences>;
+          setPrefs({
+            ...DEFAULT_PREFS,
+            ...savedPrefs,
+            subtitleStyle: {
+              ...DEFAULT_PREFS.subtitleStyle,
+              ...(savedPrefs.subtitleStyle || {}),
+            },
+          });
+        }
+        if (data.progressMap && typeof data.progressMap === 'object') {
+          const nextProg = data.progressMap as Record<string, SavedProgressEntry>;
+          progressMapRef.current = nextProg;
+          setProgressMap(nextProg);
+        }
+        const nextDeleted = Array.isArray(data.deletedSampleIds) ? data.deletedSampleIds : [];
+        setDeletedSampleIds(nextDeleted);
+        if (Array.isArray(data.markers)) {
+          setMarkers(data.markers as VideoMarker[]);
+        }
+        if (Array.isArray(data.folders)) {
+          setFolders(data.folders as MediaFolder[]);
+        }
+        if (Array.isArray(data.libraryRefs)) {
+          const restored = restoreLibraryRefs(data.libraryRefs as VideoItem[], nextDeleted);
+          const withLocalCovers = await Promise.all(
+            restored.map(async (it) => {
+              if (!it.localCoverPath) return it;
+              const assetUrl = await resolveCoverAssetUrl(it.localCoverPath);
+              return assetUrl
+                ? {...it, poster: assetUrl}
+                : {...it, localCoverPath: undefined};
+            })
+          );
+          if (cancelled) return;
+          setLibrary(withLocalCovers);
+          setActiveId((prev) =>
+            withLocalCovers.some((i) => i.id === prev) ? prev : withLocalCovers[0]?.id || ''
+          );
+        }
+        if (data.biliTools && typeof data.biliTools === 'object') {
+          setBiliToolsState(data.biliTools);
+          try {
+            localStorage.setItem(BILI_TOOLS_KEY, JSON.stringify(data.biliTools));
+          } catch {
+            // ignore
+          }
+        }
+        desktopDataHydratedRef.current = true;
+      } else {
+        desktopDataHydratedRef.current = true;
+        flushDesktopDataToDisk();
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [flushDesktopDataToDisk]);
+
+  // Debounced persist of structural app data to <exe_dir>/data/purereel_data.json on desktop
+  useEffect(() => {
+    if (!isTauriEnv() || !desktopDataHydratedRef.current) return;
+    if (desktopSaveTimerRef.current) window.clearTimeout(desktopSaveTimerRef.current);
+    desktopSaveTimerRef.current = window.setTimeout(() => {
+      flushDesktopDataToDisk();
+    }, 1200);
+    return () => {
+      if (desktopSaveTimerRef.current) {
+        window.clearTimeout(desktopSaveTimerRef.current);
+        desktopSaveTimerRef.current = null;
+      }
+    };
+  }, [prefs, library, folders, deletedSampleIds, markers, biliToolsState, flushDesktopDataToDisk]);
+
+  // Non-resetting desktop checkpoint every 15s during continuous playback (immediate flush happens on pause/exit)
+  useEffect(() => {
+    if (!isTauriEnv() || !desktopDataHydratedRef.current) return;
+    if (progressDesktopTimerRef.current) return;
+    progressDesktopTimerRef.current = window.setTimeout(() => {
+      progressDesktopTimerRef.current = null;
+      flushDesktopDataToDisk();
+    }, 15000);
+  }, [progressMap, flushDesktopDataToDisk]);
+
+  useEffect(() => {
+    return () => {
+      if (progressDesktopTimerRef.current) {
+        window.clearTimeout(progressDesktopTimerRef.current);
+        progressDesktopTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Persist ONLY lightweight references (real local paths, file signatures, permanent stream/B站 URLs) — ZERO video bytes!
   useEffect(() => {
     try {
-      const refs = library
-        .filter(
-          (i) =>
-            i.sourceKind !== 'sample' &&
-            !(i.sourceKind === 'stream' && i.src.includes('://127.0.0.1:') && (i.src.includes('/stream/') || i.src.includes('/mpd/')))
-        )
-        .map((i) => ({
-          id: i.id,
-          title: i.title,
-          subtitle: i.subtitle,
-          src: i.sourceKind === 'stream' ? i.src : '',
-          localPath: i.localPath,
-          progressKey: i.progressKey || i.id,
-          hasFileHandle: i.hasFileHandle,
-          fileName: i.fileName,
-          poster: i.poster,
-          format: i.format,
-          sourceKind: i.sourceKind,
-          duration: i.duration,
-          sizeBytes: i.sizeBytes,
-          resolution: i.resolution,
-          codecHint: i.codecHint,
-          addedAt: i.addedAt,
-          cached: i.cached,
-          folderId: i.folderId,
-          subtitles: i.subtitles
-            .filter((s) => s.localPath || s.url)
-            .map((s) => ({
-              id: s.id,
-              label: s.label,
-              lang: s.lang,
-              format: s.format,
-              url: s.url,
-              localPath: s.localPath,
-              cues: [],
-            })),
-        }));
+      const refs = buildSerializableRefs(library, false);
       localStorage.setItem(LIBRARY_REFS_KEY, JSON.stringify(refs));
     } catch {
       // QuotaExceededError fallback: retry without inline base64 data-URL posters so paths/folders still persist
       try {
-        const slimRefs = library
-          .filter(
-            (i) =>
-              i.sourceKind !== 'sample' &&
-              !(i.sourceKind === 'stream' && i.src.includes('://127.0.0.1:') && (i.src.includes('/stream/') || i.src.includes('/mpd/')))
-          )
-          .map((i) => ({
-            id: i.id,
-            title: i.title,
-            subtitle: i.subtitle,
-            src: i.sourceKind === 'stream' ? i.src : '',
-            localPath: i.localPath,
-            progressKey: i.progressKey || i.id,
-            hasFileHandle: i.hasFileHandle,
-            fileName: i.fileName,
-            poster: i.poster && !i.poster.startsWith('data:') ? i.poster : undefined,
-            format: i.format,
-            sourceKind: i.sourceKind,
-            duration: i.duration,
-            sizeBytes: i.sizeBytes,
-            resolution: i.resolution,
-            codecHint: i.codecHint,
-            addedAt: i.addedAt,
-            cached: i.cached,
-            folderId: i.folderId,
-            subtitles: i.subtitles
-              .filter((s) => s.localPath || s.url)
-              .map((s) => ({
-                id: s.id,
-                label: s.label,
-                lang: s.lang,
-                format: s.format,
-                url: s.url,
-                localPath: s.localPath,
-                cues: [],
-              })),
-          }));
+        const slimRefs = buildSerializableRefs(library, true);
         localStorage.setItem(LIBRARY_REFS_KEY, JSON.stringify(slimRefs));
       } catch {
         // ignore if storage is completely unavailable
@@ -549,6 +783,8 @@ export default function App() {
   const activeItemLocalPath = activeItem?.localPath;
   const activeItemNeedsRebind = Boolean(activeItem?.needsRebind);
   const activeItemSrc = activeItem?.src ?? '';
+  const activeItemIsBilibili = Boolean(activeItem?.isBilibili);
+  const activeItemSourceUrl = activeItem?.sourceUrl;
   const activeSubtitleSignature = useMemo(
     () =>
       (activeItem?.subtitles || [])
@@ -560,34 +796,100 @@ export default function App() {
   const activeItemRef = useRef<VideoItem | null>(activeItem);
   activeItemRef.current = activeItem;
 
+  // Auto-generate audio energy heatmap in the background for both local and online videos
+  useEffect(() => {
+    const item = activeItemRef.current;
+    if (
+      !item ||
+      !activeItemId ||
+      activeItemNeedsRebind ||
+      !resolvedSrc ||
+      resolvedSrcItemIdRef.current !== activeItemId
+    ) {
+      setActiveHeatmap(null);
+      return;
+    }
+    setActiveHeatmap(null);
+    const controller = new AbortController();
+    const customFfmpeg =
+      typeof biliToolsState.customFfmpeg === 'string' && biliToolsState.customFfmpeg.trim()
+        ? biliToolsState.customFfmpeg.trim()
+        : undefined;
+    // Slight delay so initial video startup and seek take top I/O priority
+    const timer = window.setTimeout(() => {
+      void resolveVideoAudioHeatmap({
+        item,
+        resolvedSrc,
+        customFfmpeg,
+        signal: controller.signal,
+      }).then((bins) => {
+        if (!controller.signal.aborted && bins) {
+          setActiveHeatmap(bins);
+        }
+      });
+    }, 500);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeItemId, activeItemLocalPath, activeItemNeedsRebind, resolvedSrc, biliToolsState.customFfmpeg]);
+
   // Resolve playback URL using stable primitive deps so updating duration never re-triggers URL resolution!
   useEffect(() => {
     if (!activeItemId) {
+      resolvedSrcItemIdRef.current = null;
       setResolvedSrc(null);
       return;
     }
+    // Synchronously drop stale previous-video URL so neither player nor heatmap can see the wrong item's source
+    if (resolvedSrcItemIdRef.current !== activeItemId) {
+      resolvedSrcItemIdRef.current = null;
+      setResolvedSrc(null);
+    }
     let cancelled = false;
 
+    const commitSrc = (url: string | null) => {
+      if (cancelled) return;
+      resolvedSrcItemIdRef.current = url ? activeItemId : null;
+      setResolvedSrc(url);
+    };
+
     (async () => {
+      let forceOnlineRefresh = false;
       if (activeItemLocalPath && isTauriEnv()) {
         try {
-          const assetUrl = await convertLocalPathToUrl(activeItemLocalPath);
-          if (!cancelled) setResolvedSrc(assetUrl);
+          const streamUrl = await registerLocalStreamUrl(activeItemLocalPath);
+          commitSrc(streamUrl);
           return;
         } catch {
-          if (!cancelled) setResolvedSrc(null);
-          return;
+          if (activeItemIsBilibili && activeItemSourceUrl) {
+            forceOnlineRefresh = true;
+            if (!cancelled) {
+              showToast('本地下载文件已失效，正在切回在线片源');
+              setLibrary((prev) =>
+                prev.map((it) =>
+                  it.id === activeItemId
+                    ? {...it, localPath: undefined, fileName: undefined, src: '', subtitle: 'B站 · 在线串流'}
+                    : it
+                )
+              );
+            }
+          } else {
+            commitSrc(null);
+            return;
+          }
         }
       }
 
       if (activeItemNeedsRebind && !blobUrlsRef.current.has(activeItemId) && !cachedIds.has(activeItemId)) {
-        if (!cancelled) setResolvedSrc(null);
+        commitSrc(null);
         return;
       }
 
       const memBlob = blobUrlsRef.current.get(activeItemId);
       if (memBlob) {
-        if (!cancelled) setResolvedSrc(memBlob);
+        commitSrc(memBlob);
         return;
       }
 
@@ -596,20 +898,103 @@ export default function App() {
         if (rec && !cancelled) {
           const url = URL.createObjectURL(rec.blob);
           blobUrlsRef.current.set(activeItemId, url);
-          setResolvedSrc(url);
+          commitSrc(url);
           return;
         }
       }
 
-      if (!cancelled) {
-        setResolvedSrc(activeItemSrc || null);
+      // Auto re-parse persisted Bilibili videos whose ephemeral localhost proxy URL expired after restart
+      // (or when a merged local download file was moved/deleted)
+      if (activeItemIsBilibili && activeItemSourceUrl && (!activeItemSrc || forceOnlineRefresh)) {
+        if (!isTauriEnv()) {
+          if (!cancelled) {
+            commitSrc(null);
+            showToast('B站视频需在桌面版中重新解析播放');
+          }
+          return;
+        }
+        if (biliRefreshingRef.current.has(activeItemId)) return;
+        biliRefreshingRef.current.add(activeItemId);
+        showToast('正在重新连接 B 站片源…');
+        try {
+          const toolPrefs = loadJson<{customYtDlp?: string; customFfmpeg?: string}>(BILI_TOOLS_KEY, {});
+          const info = await parseBilibiliVideo(
+            activeItemSourceUrl,
+            toolPrefs.customYtDlp,
+            toolPrefs.customFfmpeg
+          );
+          const freshUrl = info.streamUrl || '';
+          const isDash = freshUrl.includes('/mpd/');
+          setLibrary((prev) =>
+            prev.map((it) =>
+              it.id === activeItemId
+                ? {
+                    ...it,
+                    title: it.title || info.title,
+                    src: freshUrl,
+                    poster: it.localCoverPath
+                      ? it.poster
+                      : info.coverUrl || info.rawCoverUrl || it.poster,
+                    remoteCoverUrl: info.rawCoverUrl || it.remoteCoverUrl,
+                    duration: info.duration || it.duration,
+                    format: isDash ? 'DASH' : 'MP4',
+                    codecHint: isDash ? 'B站 · DASH' : 'B站 · MP4',
+                    subtitle: info.streamLabel
+                      ? `B站直连播放 · ${info.streamLabel}`
+                      : it.subtitle,
+                  }
+                : it
+            )
+          );
+          const existingRef = libraryRef.current.find((it) => it.id === activeItemId);
+          if (!existingRef?.localCoverPath && (info.coverUrl || info.rawCoverUrl)) {
+            cacheBilibiliCoverToDisk(activeItemId, info.coverUrl, info.rawCoverUrl).then(
+              (saved) => {
+                if (!saved) return;
+                setLibrary((prev) =>
+                  prev.map((it) =>
+                    it.id === activeItemId
+                      ? {
+                          ...it,
+                          localCoverPath: saved.localCoverPath,
+                          poster: saved.assetUrl,
+                        }
+                      : it
+                  )
+                );
+              }
+            );
+          }
+          commitSrc(freshUrl || null);
+        } catch (err) {
+          if (!cancelled) {
+            const msg = err instanceof Error ? err.message : String(err);
+            showToast(`B 站片源连接失败：${msg}`);
+            commitSrc(null);
+          }
+        } finally {
+          biliRefreshingRef.current.delete(activeItemId);
+        }
+        return;
       }
+
+      commitSrc(activeItemSrc || null);
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [activeItemId, activeItemLocalPath, activeItemNeedsRebind, activeItemSrc, cachedIds, reloadSeed]);
+  }, [
+    activeItemId,
+    activeItemLocalPath,
+    activeItemNeedsRebind,
+    activeItemSrc,
+    activeItemIsBilibili,
+    activeItemSourceUrl,
+    cachedIds,
+    reloadSeed,
+    showToast,
+  ]);
 
   // Load subtitle tracks ONLY when active video ID or subtitle signature actually changes
   useEffect(() => {
@@ -765,7 +1150,10 @@ export default function App() {
     };
     const onSeeked = () => {
       setCurrentTime(v.currentTime);
-      persistNow();
+      const cur = activeItemRef.current;
+      if (cur && Number.isFinite(v.currentTime) && v.currentTime >= 1) {
+        saveProgressRef.current(cur, v.currentTime, v.duration, false);
+      }
       if (autoplayPendingRef.current) {
         autoplayPendingRef.current = false;
         v.play().catch(() => {});
@@ -826,12 +1214,18 @@ export default function App() {
       }
       setCurrentTime(v.currentTime);
       if (v.buffered.length > 0) {
-        const end = v.buffered.end(v.buffered.length - 1);
+        let end = v.buffered.end(v.buffered.length - 1);
+        for (let i = 0; i < v.buffered.length; i += 1) {
+          if (v.currentTime >= v.buffered.start(i) - 0.1 && v.currentTime <= v.buffered.end(i) + 0.1) {
+            end = v.buffered.end(i);
+            break;
+          }
+        }
         setBufferedEnd((prev) => (Math.abs(prev - end) > 0.35 ? end : prev));
       }
       const now = Date.now();
       const cur = activeItemRef.current;
-      if (cur && now - lastSaveRef.current > 1000 && v.currentTime >= 1) {
+      if (cur && now - lastSaveRef.current > 1500 && v.currentTime >= 1) {
         lastSaveRef.current = now;
         saveProgressRef.current(cur, v.currentTime, v.duration, false);
       }
@@ -958,17 +1352,40 @@ export default function App() {
     setPrefs((prev) => ({...prev, libraryCardWidth: clamped}));
   }, []);
 
-  // Extract real video thumbnail covers in background (zero-copy, sequential queue)
+  const handleChangeSortMode = useCallback((mode: LibrarySortMode) => {
+    setPrefs((prev) => ({...prev, librarySort: mode}));
+  }, []);
+
+  const handleSaveVideoMeta = useCallback(
+    (itemId: string, patch: {tags: string[]; note: string}) => {
+      setLibrary((prev) =>
+        prev.map((it) =>
+          it.id === itemId
+            ? {
+                ...it,
+                tags: patch.tags,
+                note: patch.note.trim() || undefined,
+              }
+            : it
+        )
+      );
+      showToast('已保存标签与备注');
+    },
+    [showToast]
+  );
+
+  // Extract real video thumbnail covers in memory only (local videos do NOT write cover files to data/covers/)
   const scheduleCoverExtraction = useCallback((itemId: string, src: string) => {
     if (!src) return;
     queueVideoCoverExtraction(src, (meta) => {
       if (!meta.poster && !meta.duration && !meta.resolution) return;
+      const posterDataUrl = meta.poster;
       setLibrary((prev) =>
         prev.map((it) => {
           if (it.id !== itemId) return it;
           return {
             ...it,
-            poster: meta.poster || it.poster,
+            poster: it.localCoverPath ? it.poster : posterDataUrl || it.poster,
             duration: meta.duration || it.duration,
             resolution: meta.resolution || it.resolution,
           };
@@ -977,15 +1394,50 @@ export default function App() {
     });
   }, []);
 
-  // Backfill covers on startup for Tauri local references that don't have a poster yet
-  const coverBackfillDoneRef = useRef(false);
+  // Backfill covers on startup (and after desktop data hydration):
+  // - local videos missing a poster -> extract thumbnail into memory only (no file in data/covers/)
+  // - Bilibili videos missing localCoverPath -> download, compress to tiny WebP, save to data/covers/
+  const coverBackfillAttemptedRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (coverBackfillDoneRef.current || !isTauriEnv()) return;
-    coverBackfillDoneRef.current = true;
-    const missing = library.filter((i) => i.sourceKind === 'local' && i.localPath && !i.poster);
-    if (missing.length === 0) return;
+    if (!isTauriEnv() || !desktopDataHydratedRef.current) return;
+    const localMissing = library.filter(
+      (i) =>
+        i.sourceKind === 'local' &&
+        i.localPath &&
+        !i.localCoverPath &&
+        !i.poster &&
+        !coverBackfillAttemptedRef.current.has(i.id)
+    );
+    const biliMissingCover = library.filter(
+      (i) =>
+        i.isBilibili &&
+        !i.localCoverPath &&
+        Boolean(i.remoteCoverUrl || (i.poster && isLocalhostProxyUrl(i.poster))) &&
+        !coverBackfillAttemptedRef.current.has(`bili:${i.id}`)
+    );
+
+    if (localMissing.length === 0 && biliMissingCover.length === 0) {
+      return;
+    }
+
+    for (const item of localMissing) coverBackfillAttemptedRef.current.add(item.id);
+    for (const item of biliMissingCover) coverBackfillAttemptedRef.current.add(`bili:${item.id}`);
+
     (async () => {
-      for (const item of missing) {
+      for (const item of biliMissingCover) {
+        const proxyUrl = item.poster && isLocalhostProxyUrl(item.poster) ? item.poster : undefined;
+        const saved = await cacheBilibiliCoverToDisk(item.id, proxyUrl, item.remoteCoverUrl);
+        if (saved) {
+          setLibrary((prev) =>
+            prev.map((it) =>
+              it.id === item.id
+                ? {...it, localCoverPath: saved.localCoverPath, poster: saved.assetUrl}
+                : it
+            )
+          );
+        }
+      }
+      for (const item of localMissing) {
         if (!item.localPath) continue;
         try {
           const url = await convertLocalPathToUrl(item.localPath);
@@ -1668,6 +2120,16 @@ export default function App() {
         localFilesRef.current.delete(it.id);
       }
       const nextLibrary = currentLibrary.filter((i) => !i.folderId || !idsToRemove.has(i.folderId));
+      if (isTauriEnv()) {
+        const stillUsed = new Set(
+          nextLibrary.map((i) => i.localCoverPath).filter((p): p is string => Boolean(p))
+        );
+        for (const it of removedItems) {
+          if (it.localCoverPath && !stillUsed.has(it.localCoverPath)) {
+            deleteCoverFromDisk(it.localCoverPath);
+          }
+        }
+      }
 
       setFolders((prev) => prev.filter((f) => !idsToRemove.has(f.id)));
       setLibrary(nextLibrary);
@@ -1928,15 +2390,26 @@ export default function App() {
     [handleAddLocalFiles]
   );
 
-  // Add streaming URL (also supports local proxied Bilibili streams)
+  // Add streaming URL (also supports persistent Bilibili references with auto re-parse)
   const handleAddStreamUrl = useCallback(
-    (url: string, title: string, subtitle?: SubtitleTrack, poster?: string, duration?: number) => {
+    (
+      url: string,
+      title: string,
+      subtitle?: SubtitleTrack,
+      poster?: string,
+      duration?: number,
+      meta?: {sourceUrl?: string; isBilibili?: boolean; remoteCoverUrl?: string}
+    ) => {
       const isBiliDash = url.includes('://127.0.0.1:') && url.includes('/mpd/');
       const isBiliMp4 = url.includes('://127.0.0.1:') && url.includes('/stream/');
-      const isBiliProxy = isBiliDash || isBiliMp4;
+      const isBili = Boolean(meta?.isBilibili && meta.sourceUrl) || isBiliDash || isBiliMp4;
+      const permanentUrl = meta?.sourceUrl?.trim();
       const format = isBiliDash ? 'DASH' : isBiliMp4 ? 'MP4' : detectVideoFormat(url);
-      const key = `url:${url.trim()}`;
+      const key =
+        meta?.isBilibili && permanentUrl ? `bili:${permanentUrl}` : `url:${url.trim()}`;
       const saved = progressMap[key];
+      const existing = libraryRef.current.find((i) => i.id === key);
+      const stableCover = meta?.remoteCoverUrl || (!isLocalhostProxyUrl(poster) ? poster : undefined);
       const item: VideoItem = {
         id: key,
         progressKey: key,
@@ -1945,19 +2418,52 @@ export default function App() {
           ? 'B站直连播放 · DASH 高清'
           : isBiliMp4
             ? 'B站直连播放 · 临时流'
-            : `网络串流 · ${format}`,
+            : isBili
+              ? 'B站视频'
+              : `网络串流 · ${format}`,
         src: url,
-        poster,
+        sourceUrl: permanentUrl || existing?.sourceUrl,
+        isBilibili: isBili || undefined,
+        remoteCoverUrl: stableCover || existing?.remoteCoverUrl,
+        localCoverPath: existing?.localCoverPath,
+        poster: existing?.localCoverPath && existing.poster
+          ? existing.poster
+          : poster || stableCover || existing?.poster,
         format: format === 'UNKNOWN' ? 'MP4' : format,
         sourceKind: 'stream',
-        duration: duration ?? saved?.duration,
-        codecHint: isBiliDash ? 'B站 · DASH' : isBiliMp4 ? 'B站 · MP4' : format,
-        subtitles: subtitle ? [subtitle] : [],
-        addedAt: Date.now(),
+        duration: duration ?? existing?.duration ?? saved?.duration,
+        codecHint: isBiliDash ? 'B站 · DASH' : isBiliMp4 ? 'B站 · MP4' : isBili ? 'B站' : format,
+        subtitles: subtitle
+          ? [subtitle, ...(existing?.subtitles || []).filter((s) => s.id !== subtitle.id)]
+          : existing?.subtitles || [],
+        tags: existing?.tags,
+        note: existing?.note,
+        folderId: existing?.folderId,
+        addedAt: existing?.addedAt || Date.now(),
       };
       setLibrary((prev) => [item, ...prev.filter((i) => i.id !== key)]);
+      if (isBili && isTauriEnv() && !existing?.localCoverPath && (poster || stableCover)) {
+        cacheBilibiliCoverToDisk(
+          key,
+          poster && isLocalhostProxyUrl(poster) ? poster : undefined,
+          stableCover
+        ).then((savedCover) => {
+          if (!savedCover) return;
+          setLibrary((prev) =>
+            prev.map((it) =>
+              it.id === key
+                ? {
+                    ...it,
+                    localCoverPath: savedCover.localCoverPath,
+                    poster: savedCover.assetUrl,
+                  }
+                : it
+            )
+          );
+        });
+      }
       selectVideo(item, true);
-      showToast(isBiliProxy ? `正在播放 B 站视频：${title}` : `已添加串流：${title}`);
+      showToast(isBili ? `正在播放 B 站视频：${title}` : `已添加串流：${title}`);
     },
     [progressMap, selectVideo, showToast]
   );
@@ -1986,6 +2492,13 @@ export default function App() {
       localFilesRef.current.delete(item.id);
 
       const nextLibrary = libraryRef.current.filter((i) => i.id !== item.id);
+      if (
+        isTauriEnv() &&
+        item.localCoverPath &&
+        !nextLibrary.some((i) => i.localCoverPath === item.localCoverPath)
+      ) {
+        deleteCoverFromDisk(item.localCoverPath);
+      }
       setLibrary(nextLibrary);
       if (activeId === item.id) {
         setActiveId(nextLibrary[0]?.id || '');
@@ -2118,12 +2631,10 @@ export default function App() {
     {id: 'cinema', label: '影院', icon: <Play className="w-4 h-4" />},
     {id: 'library', label: '媒体库', icon: <Film className="w-4 h-4" />},
     {id: 'records', label: '记录', icon: <Bookmark className="w-4 h-4" />},
-    {id: 'offline', label: '离线缓存', icon: <HardDrive className="w-4 h-4" />},
     {id: 'formats', label: '格式支持', icon: <Info className="w-4 h-4" />},
   ];
 
   const isCinemaVisible = section === 'cinema';
-  const activeCached = activeItem ? cachedIds.has(activeItem.id) : false;
 
   const isPaperTheme = prefs.theme === 'paper';
   const toggleTheme = useCallback(() => {
@@ -2133,14 +2644,77 @@ export default function App() {
     }));
   }, []);
 
-  // Quietly register a finished desktop download into the library without interrupting current playback
+  // Quietly register a finished desktop download into the library without interrupting current playback.
+  // If it matches an existing Bilibili card by sourceUrl, merge the local file directly into that card.
   const registerDownloadedVideoQuietly = useCallback(
-    async (filePath: string, subtitle?: SubtitleTrack) => {
+    async (
+      filePath: string,
+      subtitle?: SubtitleTrack,
+      sourceUrl?: string
+    ): Promise<'merged' | 'added' | 'skipped'> => {
       const baseName = getBaseNameFromPath(filePath);
-      if (/\.(m4a|mp3|flac|wav|ogg|aac)$/i.test(baseName)) return;
+      if (/\.(m4a|mp3|flac|wav|ogg|aac)$/i.test(baseName)) return 'skipped';
       const format = detectVideoFormat(baseName);
+      const resolvedFormat = format === 'UNKNOWN' ? 'MP4' : format;
       const sigKey = normalizePathKey(filePath);
       const sizeBytes = await getLocalFileSize(filePath);
+
+      const normalizeSourceKey = (raw?: string) =>
+        (raw || '').trim().split('#')[0].replace(/\/+$/, '').toLowerCase();
+      const targetSourceKey = normalizeSourceKey(sourceUrl);
+      const matchedBili = targetSourceKey
+        ? libraryRef.current.find(
+            (i) => i.isBilibili && normalizeSourceKey(i.sourceUrl) === targetSourceKey
+          )
+        : undefined;
+
+      if (matchedBili) {
+        // If this card is currently playing, save its exact timestamp so switching to local resumes seamlessly
+        if (activeItemRef.current?.id === matchedBili.id && videoRef.current) {
+          const curTime = videoRef.current.currentTime;
+          const dur = videoRef.current.duration;
+          if (Number.isFinite(curTime) && curTime > 0) {
+            const pKey = matchedBili.progressKey || matchedBili.id;
+            progressMapRef.current[pKey] = {
+              position: curTime,
+              duration:
+                Number.isFinite(dur) && dur > 0
+                  ? dur
+                  : matchedBili.duration || progressMapRef.current[pKey]?.duration || 0,
+              updatedAt: Date.now(),
+            };
+          }
+        }
+        setLibrary((prev) =>
+          prev
+            .filter((i) => i.id !== sigKey || i.id === matchedBili.id)
+            .map((i) =>
+              i.id === matchedBili.id
+                ? {
+                    ...i,
+                    localPath: filePath,
+                    fileName: baseName,
+                    format: resolvedFormat,
+                    codecHint: format,
+                    sizeBytes: sizeBytes ?? i.sizeBytes,
+                    src: '',
+                    subtitle: 'B站 · 已下载本地',
+                    needsRebind: false,
+                    subtitles: subtitle
+                      ? [subtitle, ...i.subtitles.filter((s) => s.id !== subtitle.id)]
+                      : i.subtitles,
+                  }
+                : i
+            )
+        );
+        if (!matchedBili.poster && !matchedBili.localCoverPath) {
+          convertLocalPathToUrl(filePath)
+            .then((url) => scheduleCoverExtraction(matchedBili.id, url))
+            .catch(() => {});
+        }
+        return 'merged';
+      }
+
       const savedPos = progressMapRef.current[sigKey];
       const item: VideoItem = {
         id: sigKey,
@@ -2150,7 +2724,7 @@ export default function App() {
         src: '',
         localPath: filePath,
         fileName: baseName,
-        format: format === 'UNKNOWN' ? 'MP4' : format,
+        format: resolvedFormat,
         sourceKind: 'local',
         sizeBytes,
         duration: savedPos?.duration,
@@ -2181,9 +2755,137 @@ export default function App() {
       convertLocalPathToUrl(filePath)
         .then((url) => scheduleCoverExtraction(sigKey, url))
         .catch(() => {});
+      return 'added';
     },
     [scheduleCoverExtraction]
   );
+
+  // Always-mounted listener for Tampermonkey browser companion (127.0.0.1:47821)
+  const externalAddBusyRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!isTauriEnv()) return;
+    let unlisten: (() => void) | undefined;
+
+    const isBiliUrl = (raw: string) =>
+      /(^|\/\/|\.)bilibili\.com\//i.test(raw) ||
+      /(^|\/\/|\.)b23\.tv\//i.test(raw) ||
+      /^(BV[0-9A-Za-z]{10}|av\d+)$/i.test(raw.trim());
+
+    listenExternalAdd(async ({url, title, autoPlay}) => {
+      const cleaned = url.trim();
+      if (!cleaned || externalAddBusyRef.current.has(cleaned)) return;
+      externalAddBusyRef.current.add(cleaned);
+      try {
+        if (isBiliUrl(cleaned)) {
+          showToast(autoPlay ? '正在从浏览器接收并播放 B 站视频…' : '正在从浏览器接收 B 站视频…');
+          const toolPrefs = loadJson<{customYtDlp?: string; customFfmpeg?: string}>(
+            BILI_TOOLS_KEY,
+            {}
+          );
+          const info = await parseBilibiliVideo(
+            cleaned,
+            toolPrefs.customYtDlp,
+            toolPrefs.customFfmpeg
+          );
+          const freshUrl = info.streamUrl || '';
+          const permanentUrl = info.inputUrl || cleaned;
+          const isDash = freshUrl.includes('/mpd/');
+          const key = `bili:${permanentUrl}`;
+          const existing = libraryRef.current.find((i) => i.id === key);
+          const stableCover = info.rawCoverUrl || existing?.remoteCoverUrl;
+          const resolvedTitle = info.title || title?.trim() || existing?.title || 'B 站视频';
+          const item: VideoItem = {
+            id: key,
+            progressKey: key,
+            title: resolvedTitle,
+            subtitle: info.streamLabel
+              ? `B站直连播放 · ${info.streamLabel}`
+              : 'B站视频',
+            src: freshUrl,
+            sourceUrl: permanentUrl,
+            isBilibili: true,
+            remoteCoverUrl: stableCover,
+            localCoverPath: existing?.localCoverPath,
+            poster:
+              existing?.localCoverPath && existing.poster
+                ? existing.poster
+                : info.coverUrl || stableCover || existing?.poster,
+            format: isDash ? 'DASH' : 'MP4',
+            sourceKind: 'stream',
+            duration: info.duration ?? existing?.duration,
+            codecHint: isDash ? 'B站 · DASH' : 'B站 · MP4',
+            subtitles: existing?.subtitles || [],
+            tags: existing?.tags,
+            note: existing?.note,
+            folderId: existing?.folderId,
+            addedAt: existing?.addedAt || Date.now(),
+          };
+          setLibrary((prev) => [item, ...prev.filter((i) => i.id !== key)]);
+          if (!existing?.localCoverPath && (info.coverUrl || stableCover)) {
+            cacheBilibiliCoverToDisk(key, info.coverUrl, stableCover).then((savedCover) => {
+              if (!savedCover) return;
+              setLibrary((prev) =>
+                prev.map((it) =>
+                  it.id === key
+                    ? {
+                        ...it,
+                        localCoverPath: savedCover.localCoverPath,
+                        poster: savedCover.assetUrl,
+                      }
+                    : it
+                )
+              );
+            });
+          }
+          if (autoPlay && freshUrl) {
+            selectVideo(item, true);
+            showToast(`正在播放来自浏览器的视频：${resolvedTitle}`);
+          } else {
+            showToast(`已添加到媒体库：${resolvedTitle}`);
+          }
+        } else {
+          const format = detectVideoFormat(cleaned);
+          const key = `url:${cleaned}`;
+          const existing = libraryRef.current.find((i) => i.id === key);
+          const resolvedTitle = title?.trim() || existing?.title || '网页视频';
+          const item: VideoItem = {
+            id: key,
+            progressKey: key,
+            title: resolvedTitle,
+            subtitle: `网络串流 · ${format}`,
+            src: cleaned,
+            sourceUrl: cleaned,
+            format: format === 'UNKNOWN' ? 'MP4' : format,
+            sourceKind: 'stream',
+            codecHint: format,
+            subtitles: existing?.subtitles || [],
+            tags: existing?.tags,
+            note: existing?.note,
+            folderId: existing?.folderId,
+            addedAt: existing?.addedAt || Date.now(),
+          };
+          setLibrary((prev) => [item, ...prev.filter((i) => i.id !== key)]);
+          if (autoPlay) {
+            selectVideo(item, true);
+            showToast(`正在播放来自浏览器的视频：${resolvedTitle}`);
+          } else {
+            showToast(`已添加到媒体库：${resolvedTitle}`);
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(`接收浏览器视频失败：${msg}`);
+      } finally {
+        externalAddBusyRef.current.delete(cleaned);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, [selectVideo, showToast]);
 
   // Always-mounted global listener so Bilibili downloads keep reporting even after closing the modal!
   const downloadMetaRef = useRef<Map<string, DownloadTask>>(new Map());
@@ -2224,8 +2926,17 @@ export default function App() {
       });
       if (prog.status === 'done') {
         if (prog.filePath && !prevTask?.isAudioOnly) {
-          registerDownloadedVideoQuietly(prog.filePath, prevTask?.subtitle);
-          showToast(`下载完成：${prevTask?.title || '视频'}（已加入媒体库）`);
+          registerDownloadedVideoQuietly(
+            prog.filePath,
+            prevTask?.subtitle,
+            prevTask?.inputUrl
+          ).then((outcome) => {
+            if (outcome === 'merged') {
+              showToast(`下载完成：${prevTask?.title || '视频'}（已合并到原卡片）`);
+            } else {
+              showToast(`下载完成：${prevTask?.title || '视频'}（已加入媒体库）`);
+            }
+          });
         } else {
           showToast(`下载完成：${prevTask?.title || '文件'}`);
         }
@@ -2296,9 +3007,17 @@ export default function App() {
     async (task: DownloadTask) => {
       if (!task.filePath) return;
       setDownloadsOpen(false);
+      const targetNorm = normalizePathKey(task.filePath);
+      const existing = libraryRef.current.find(
+        (i) => i.id === targetNorm || (i.localPath && normalizePathKey(i.localPath) === targetNorm)
+      );
+      if (existing) {
+        selectVideo(existing, true);
+        return;
+      }
       await handleAddLocalPaths([task.filePath], task.subtitle);
     },
-    [handleAddLocalPaths]
+    [handleAddLocalPaths, selectVideo]
   );
 
   const handleOpenDownloadFolder = useCallback(
@@ -2338,6 +3057,67 @@ export default function App() {
     [downloadTasks]
   );
 
+  const handleDownloadVideo = useCallback(
+    async (item: VideoItem) => {
+      if (item.isBilibili && item.sourceUrl) {
+        if (!isTauriEnv()) {
+          showToast('B 站视频下载需在 Windows 桌面版中使用');
+          return;
+        }
+        const activeTask = downloadTasks.find(
+          (t) =>
+            t.inputUrl === item.sourceUrl &&
+            !t.isAudioOnly &&
+            (t.status === 'starting' || t.status === 'downloading' || t.status === 'merging')
+        );
+        if (activeTask) {
+          setDownloadsOpen(true);
+          return;
+        }
+        const toolPrefs = loadJson<{
+          customYtDlp?: string;
+          customFfmpeg?: string;
+          downloadDir?: string;
+        }>(BILI_TOOLS_KEY, {});
+        try {
+          await handleStartBiliDownload({
+            inputUrl: item.sourceUrl,
+            title: item.title,
+            coverUrl: item.poster || item.remoteCoverUrl,
+            qualityLabel: '最佳画质（自动合并 MP4）',
+            outputDir: toolPrefs.downloadDir,
+            customYtDlp: toolPrefs.customYtDlp,
+            customFfmpeg: toolPrefs.customFfmpeg,
+            subtitle: item.subtitles[0],
+          });
+          showToast(`已加入后台下载：${item.title}（右上角「下载」查看）`);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : '启动下载失败');
+        }
+        return;
+      }
+
+      showToast('仅支持解析网址导入的视频下载');
+    },
+    [downloadTasks, handleStartBiliDownload, showToast]
+  );
+
+  const activeItemDownloadTask = useMemo(() => {
+    if (!activeItem?.sourceUrl) return null;
+    return (
+      downloadTasks.find(
+        (t) =>
+          t.inputUrl === activeItem.sourceUrl &&
+          !t.isAudioOnly &&
+          (t.status === 'starting' || t.status === 'downloading' || t.status === 'merging')
+      ) || null
+    );
+  }, [activeItem?.sourceUrl, downloadTasks]);
+
+  const activeItemCanDownload = useMemo(() => {
+    return Boolean(activeItem?.isBilibili && activeItem.sourceUrl);
+  }, [activeItem]);
+
   const handleSelectPlaylistVideo = useCallback(
     (item: VideoItem) => selectVideo(item, true),
     [selectVideo]
@@ -2353,7 +3133,11 @@ export default function App() {
     <div className="theme-shell min-h-screen bg-[#0A0B0D] text-[#F1F2F4] flex flex-col">
       {/* Top Bar Contract: [Brand wordmark, one line] — [5 nav links] — [theme switch + 1 primary action] */}
       <header className="sticky top-0 z-30 h-14 border-b border-white/8 bg-[#0A0B0D]/90 backdrop-blur-md">
-        <div className="mx-auto flex h-full max-w-[1480px] items-center justify-between gap-6 px-4 sm:px-6 lg:px-8">
+        <div
+          className={`mx-auto flex h-full items-center justify-between gap-6 px-4 sm:px-6 lg:px-8 ${
+            isCinemaVisible ? 'max-w-none' : 'max-w-[1480px]'
+          }`}
+        >
           <button
             type="button"
             onClick={() => setSection('cinema')}
@@ -2451,12 +3235,18 @@ export default function App() {
       />
 
       {/* Main Content */}
-      <main className="mx-auto w-full max-w-[1480px] flex-1 px-4 pt-5 pb-24 sm:px-6 lg:px-8 md:pb-12">
+      <main
+        className={`mx-auto w-full flex-1 px-4 pt-5 pb-24 sm:px-6 lg:px-8 md:pb-10 ${
+          isCinemaVisible ? 'max-w-none' : 'max-w-[1480px]'
+        }`}
+      >
         {/* Persistent Cinema View (Player + collapsible Right-Side Playlist) */}
         <div className={isCinemaVisible ? 'block' : 'hidden'}>
           <div
             className={`grid grid-cols-1 gap-5 items-start ${
-              prefs.playlistOpen ? 'lg:grid-cols-[minmax(0,1fr)_336px]' : 'lg:grid-cols-1'
+              prefs.playlistOpen
+                ? 'lg:grid-cols-[minmax(0,1fr)_336px] 2xl:grid-cols-[minmax(0,1fr)_360px]'
+                : 'lg:grid-cols-1'
             }`}
           >
             {/* Left / Primary Column: Video Player + Now Playing Strip */}
@@ -2483,8 +3273,6 @@ export default function App() {
                 qualities={qualities}
                 activeQuality={activeQuality}
                 castState={cast.castState}
-                cacheProgress={activeItem ? cacheProgressMap[activeItem.id] : undefined}
-                isCached={activeCached}
                 onTogglePlay={handleTogglePlay}
                 onSeek={handleSeek}
                 onSkip={handleSkip}
@@ -2499,10 +3287,14 @@ export default function App() {
                 onToggleSubtitlesQuick={handleToggleSubtitlesQuick}
                 onOpenCast={() => setCastModalOpen(true)}
                 onSelectQuality={setQuality}
-                onCacheToggle={() => activeItem && handleCacheToggle(activeItem)}
                 onDropFiles={handleDirectDropFiles}
                 onRetry={() => {
                   clearError();
+                  if (activeItem?.isBilibili && activeItem.sourceUrl) {
+                    setLibrary((prev) =>
+                      prev.map((it) => (it.id === activeItem.id ? {...it, src: ''} : it))
+                    );
+                  }
                   setReloadSeed((n) => n + 1);
                 }}
                 onOpenAddModal={() => setAddModalOpen(true)}
@@ -2515,12 +3307,16 @@ export default function App() {
                 activeLoopRange={activeLoopRange}
                 onAddPointMarker={handleAddPointMarkerQuick}
                 onClearLoopRange={handleClearLoopRange}
+                audioHeatmap={activeHeatmap}
+                heatmapMode={prefs.heatmapMode ?? 'heatmap'}
+                onChangeHeatmapMode={(mode) => setPrefs((prev) => ({...prev, heatmapMode: mode}))}
                 shortcutsEnabled={
                   isCinemaVisible &&
                   !subtitlePanelOpen &&
                   !castModalOpen &&
                   !addModalOpen &&
                   !extractModalOpen &&
+                  !metaModalItem &&
                   !downloadsOpen
                 }
               />
@@ -2558,12 +3354,6 @@ export default function App() {
                           <span className="truncate max-w-[260px]" title={activeItem.localPath}>
                             直接读取原文件
                           </span>
-                        </>
-                      )}
-                      {activeCached && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-[#E5A93C]">已离线缓存</span>
                         </>
                       )}
                     </div>
@@ -2646,30 +3436,59 @@ export default function App() {
                       <span>提取音频</span>
                     </button>
 
-                    {!isStreamOnlyFormat(activeItem.format) && !activeItem.localPath && !activeItem.needsRebind && (
+                    <button
+                      type="button"
+                      onClick={() => setMetaModalItem(activeItem)}
+                      title="编辑视频标签与备注"
+                      className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        (activeItem.tags && activeItem.tags.length > 0) || activeItem.note
+                          ? 'border-[#E5A93C]/45 bg-[#E5A93C]/10 text-[#E5A93C]'
+                          : 'border-white/10 bg-white/[0.03] text-[#E5E7EB] hover:bg-white/8 hover:text-white'
+                      }`}
+                    >
+                      <Tag className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>
+                        {activeItem.tags && activeItem.tags.length > 0
+                          ? `标签 (${activeItem.tags.length})`
+                          : '标签/备注'}
+                      </span>
+                    </button>
+
+                    {activeItemCanDownload && (
                       <button
                         type="button"
-                        onClick={() => handleCacheToggle(activeItem)}
+                        onClick={() => handleDownloadVideo(activeItem)}
+                        title={
+                          activeItemDownloadTask
+                            ? '点击查看下载进度'
+                            : activeItem.localPath
+                              ? '已下载到本地（优先播放本地），点击可重新下载'
+                              : '下载此解析视频到本地'
+                        }
                         className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          activeCached
-                            ? 'border-[#E5A93C]/40 bg-[#E5A93C]/10 text-[#E5A93C]'
-                            : 'border-white/10 bg-white/[0.03] text-[#E5E7EB] hover:bg-white/8 hover:text-white'
+                          activeItemDownloadTask
+                            ? 'border-[#E5A93C]/50 bg-[#E5A93C]/12 text-[#E5A93C]'
+                            : activeItem.localPath
+                              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/18'
+                              : 'border-white/10 bg-white/[0.03] text-[#E5E7EB] hover:bg-white/8 hover:text-white'
                         }`}
                       >
-                        {cacheProgressMap[activeItem.id]?.status === 'downloading' ? (
+                        {activeItemDownloadTask ? (
                           <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            <span className="font-mono-num">{cacheProgressMap[activeItem.id].percent}%</span>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            <span className="font-mono-num">
+                              下载中 {Math.round(activeItemDownloadTask.percent || 0)}%
+                            </span>
                           </>
-                        ) : activeCached ? (
+                        ) : activeItem.localPath ? (
                           <>
-                            <Check className="w-3.5 h-3.5" />
-                            <span>已缓存</span>
+                            <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>已下载</span>
                           </>
                         ) : (
                           <>
-                            <Download className="w-3.5 h-3.5" />
-                            <span>离线缓存</span>
+                            <Download className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+                            <span>下载视频</span>
                           </>
                         )}
                       </button>
@@ -2731,7 +3550,6 @@ export default function App() {
                 items={library}
                 activeId={activeId}
                 progressMap={progressMap}
-                cachedIds={cachedIds}
                 markers={activeMarkers}
                 currentTime={currentSecond}
                 pendingRangeStart={pendingRangeStart}
@@ -2779,16 +3597,19 @@ export default function App() {
               items={library}
               folders={folders}
               activeId={activeId}
-              cachedIds={cachedIds}
-              cacheProgressMap={cacheProgressMap}
               positions={positions}
+              progressUpdatedMap={progressUpdatedMap}
+              downloadTasks={downloadTasks}
               cardWidth={prefs.libraryCardWidth ?? 280}
               onChangeCardWidth={handleChangeCardWidth}
+              sortMode={prefs.librarySort ?? 'addedDesc'}
+              onChangeSortMode={handleChangeSortMode}
               deletedSampleCount={deletedSampleIds.length}
               onRestoreSamples={handleRestoreSamples}
               onSelectVideo={(item) => selectVideo(item, true)}
               onPlayFolder={handlePlayFolder}
-              onCacheToggle={handleCacheToggle}
+              onDownloadVideo={handleDownloadVideo}
+              onEditMeta={setMetaModalItem}
               onRemoveItem={handleRemoveItem}
               onAddFolder={handleAddFolder}
               onRefreshFolder={handleRefreshFolder}
@@ -2823,26 +3644,17 @@ export default function App() {
           />
         )}
 
-        {/* Dedicated Offline Cache View */}
-        {section === 'offline' && (
-          <OfflineCacheView
-            items={library}
-            cachedIds={cachedIds}
-            cacheProgressMap={cacheProgressMap}
-            storageUsage={storageUsage}
-            onPlay={(item) => selectVideo(item, true)}
-            onCacheToggle={handleCacheToggle}
-            onClearAll={handleClearAllCache}
-          />
-        )}
-
         {/* Dedicated Format Support View */}
         {section === 'formats' && <FormatSupportView />}
       </main>
 
       {/* Quiet footer */}
       <footer className="hidden md:block border-t border-white/6 py-5">
-        <div className="mx-auto flex max-w-[1480px] items-center justify-between gap-4 px-8 text-xs text-[#6B7280]">
+        <div
+          className={`mx-auto flex items-center justify-between gap-4 px-8 text-xs text-[#6B7280] ${
+            isCinemaVisible ? 'max-w-none' : 'max-w-[1480px]'
+          }`}
+        >
           <span>映月 · 纯净无广告本地与串流视频播放器</span>
           <span>支持直接拖入视频与字幕 · 仅记录位置与播放进度</span>
         </div>
@@ -2863,9 +3675,9 @@ export default function App() {
               onClick={() => setSection('cinema')}
               className="flex items-center gap-3 min-w-0 text-left cursor-pointer"
             >
-              {activeItem.poster && (
+              {(activeItem.poster || activeItem.remoteCoverUrl) && (
                 <img
-                  src={activeItem.poster}
+                  src={activeItem.poster || activeItem.remoteCoverUrl}
                   alt={activeItem.title}
                   referrerPolicy="no-referrer"
                   className="h-10 w-16 rounded-md object-cover shrink-0 border border-white/8"
@@ -2903,7 +3715,7 @@ export default function App() {
 
       {/* Mobile Bottom Tab Bar */}
       <nav
-        className="fixed inset-x-0 bottom-0 z-40 grid h-14 grid-cols-5 border-t border-white/8 bg-[#0A0B0D]/95 backdrop-blur-md md:hidden pb-safe"
+        className="fixed inset-x-0 bottom-0 z-40 grid h-14 grid-cols-4 border-t border-white/8 bg-[#0A0B0D]/95 backdrop-blur-md md:hidden pb-safe"
         aria-label="主导航"
       >
         {navItems.map((nav) => (
@@ -3019,6 +3831,14 @@ export default function App() {
         initialRange={extractInitialRange}
         onClose={() => setExtractModalOpen(false)}
         onNotify={showToast}
+      />
+
+      <VideoMetaModal
+        open={Boolean(metaModalItem)}
+        item={metaModalItem}
+        allTags={allLibraryTags}
+        onClose={() => setMetaModalItem(null)}
+        onSave={handleSaveVideoMeta}
       />
     </div>
   );

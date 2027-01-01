@@ -57,6 +57,7 @@ function loadBiliPrefs(): BiliToolPrefs {
 function saveBiliPrefs(prefs: BiliToolPrefs) {
   try {
     localStorage.setItem(BILI_TOOLS_KEY, JSON.stringify(prefs));
+    window.dispatchEvent(new CustomEvent('purereel:bili-prefs-changed', {detail: prefs}));
   } catch {
     // ignore
   }
@@ -72,7 +73,14 @@ interface AddMediaModalProps {
     handles?: Array<FileSystemFileHandle | undefined>
   ) => void;
   onAddLocalPaths: (paths: string[], subtitle?: SubtitleTrack) => void;
-  onAddStreamUrl: (url: string, title: string, subtitle?: SubtitleTrack, poster?: string, duration?: number) => void;
+  onAddStreamUrl: (
+    url: string,
+    title: string,
+    subtitle?: SubtitleTrack,
+    poster?: string,
+    duration?: number,
+    meta?: {sourceUrl?: string; isBilibili?: boolean; remoteCoverUrl?: string}
+  ) => void;
   onAddFolder?: () => void;
   downloadTasks?: DownloadTask[];
   onStartBiliDownload?: (params: {
@@ -107,6 +115,7 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
   const [streamUrl, setStreamUrl] = useState('');
   const [streamTitle, setStreamTitle] = useState('');
   const [autoCache, setAutoCache] = useState(false); // Zero-copy by default!
+  const [scriptCopied, setScriptCopied] = useState(false);
   const [attachedSub, setAttachedSub] = useState<SubtitleTrack | undefined>();
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -163,6 +172,38 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
       unlisten?.();
     };
   }, [open, isTauri]);
+
+  const handleDownloadCompanionScript = async () => {
+    try {
+      const res = await fetch('/purereel-companion.user.js');
+      if (!res.ok) throw new Error('脚本文件读取失败');
+      const text = await res.text();
+      const blob = new Blob([text], {type: 'text/javascript;charset=utf-8'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'purereel-companion.user.js';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      setFormError('导出油猴脚本失败，请重试。');
+    }
+  };
+
+  const handleCopyCompanionScript = async () => {
+    try {
+      const res = await fetch('/purereel-companion.user.js');
+      if (!res.ok) throw new Error('脚本文件读取失败');
+      const text = await res.text();
+      await navigator.clipboard.writeText(text);
+      setScriptCopied(true);
+      window.setTimeout(() => setScriptCopied(false), 2000);
+    } catch {
+      setFormError('复制脚本代码失败，请改用下载 .user.js 文件。');
+    }
+  };
 
   if (!open) return null;
 
@@ -363,8 +404,13 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
       biliInfo.streamUrl,
       biliInfo.title,
       attachedSub,
-      biliInfo.coverUrl,
-      biliInfo.duration
+      biliInfo.coverUrl || biliInfo.rawCoverUrl,
+      biliInfo.duration,
+      {
+        sourceUrl: biliInfo.inputUrl,
+        isBilibili: true,
+        remoteCoverUrl: biliInfo.rawCoverUrl,
+      }
     );
     onNotify?.(`正在播放 B 站视频：${biliInfo.title}`);
     resetAndClose();
@@ -521,20 +567,6 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
                 </div>
                 <span className="text-xs text-[#9CA3AF] shrink-0">选择目录 ›</span>
               </button>
-            )}
-
-            {!isTauri && (
-              <label className="flex items-start gap-3 rounded-xl bg-white/[0.02] px-4 py-3 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoCache}
-                  onChange={(e) => setAutoCache(e.target.checked)}
-                  className="mt-0.5 h-4 w-4 accent-[#E5A93C] cursor-pointer"
-                />
-                <span className="text-xs leading-relaxed text-[#9CA3AF]">
-                  同时复制一份到浏览器离线缓存（默认关闭以节省空间；不勾选时仅记录引用与进度）
-                </span>
-              </label>
             )}
           </div>
         )}
@@ -939,6 +971,44 @@ export const AddMediaModal: React.FC<AddMediaModalProps> = ({
                 <p className="text-[11px] leading-relaxed text-[#6B7280]">
                   仅支持公开可访问的 B 站视频，供个人离线学习与观看；不会收集或存储任何账号信息。
                 </p>
+
+                <div className="rounded-xl border border-white/8 bg-white/[0.02] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[#E5E7EB]">
+                      浏览器油猴脚本（一键发送）
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[#8C93A0]">
+                      安装到 Tampermonkey 后，在 B 站页面点击「发送到映月」即可导入本软件
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleCopyCompanionScript}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 text-[11px] font-medium text-[#E5E7EB] hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      {scriptCopied ? (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#E5A93C]" aria-hidden="true" />
+                          <span>已复制</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>复制脚本</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadCompanionScript}
+                      className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#E5A93C]/40 bg-[#E5A93C]/12 px-2.5 text-[11px] font-medium text-[#E5A93C] hover:bg-[#E5A93C]/20 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>下载 .user.js</span>
+                    </button>
+                  </div>
+                </div>
               </>
             )}
           </div>
